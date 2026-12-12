@@ -2,6 +2,8 @@
 
 Downstream GNOME Papers 51.1 for Linux, using GNOME Platform 51. Ctrl+S saves to the current PDF while keeping the reading position. Ctrl+Shift+S opens Save As.
 
+If Papers downloads a PDF to open it, Ctrl+S writes back to the original location. This also works from a second window. For compressed PDFs, Papers preserves the detected gzip, bzip2 or xz format when saving. Keep the matching extension when saving a copy.
+
 If you close a window while Papers is saving, it stays open until the active write and any queued Ctrl+S finish. A failed write leaves the document open with **Retry** and **Save As**. Once a write to a mounted sync folder completes, its sync client can upload independently.
 
 This build also carries forward readable text selection, stale annotation deletion safeguards, Chinese FreeText font fallback when one font covers the text, and persistence of manually closed note popups.
@@ -37,3 +39,5 @@ python3 scripts/test-installer.py
 ```
 
 The Meson suite includes the shell's save and file-monitor regressions and the selection, popup, annotation lifecycle, FreeText, and save/reopen tests. Run the GTK tests on a private display and D-Bus session with in-memory settings. The fixtures are disposable or from the upstream source distribution.
+
+The window test forces a temporary PDF through the download path. To exercise GVfs directly, mount `localtest:///` in the private session without FUSE and set `PAPERS_TEST_GVFS_DIR` to a scratch directory visible at the same path inside and outside the sandbox. The compressed save tests run when the corresponding command is available.

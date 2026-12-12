@@ -1,3 +1,144 @@
+diff --git a/libdocument/pps-document-factory.c b/libdocument/pps-document-factory.c
+index e082476..e6e1423 100644
+--- a/libdocument/pps-document-factory.c
++++ b/libdocument/pps-document-factory.c
+@@ -296,11 +296,14 @@ pps_document_factory_get_document (const char *uri,
+ 			g_propagate_error (error, err);
+ 			return NULL;
+ 		}
+-		if (uri_unc)
++		if (uri_unc) {
+ 			g_object_set_data_full (G_OBJECT (document),
+ 			                        "uri-uncompressed",
+ 			                        uri_unc,
+ 			                        (GDestroyNotify) free_uncompressed_uri);
++			g_object_set_data (G_OBJECT (document), "pps-compression-type",
++			                   GINT_TO_POINTER (compression));
++		}
+ 
+ 		return g_steal_pointer (&document);
+ 	}
+diff --git a/libdocument/pps-file-helpers.c b/libdocument/pps-file-helpers.c
+index 2a1cff2..e05de9a 100644
+--- a/libdocument/pps-file-helpers.c
++++ b/libdocument/pps-file-helpers.c
+@@ -483,39 +483,30 @@ static const char *compressor_cmds[] = {
+ 	"xz"
+ };
+ 
+-#define N_ARGS 4
+-#define BUFFER_SIZE 1024
+-
+-static void
+-compression_child_setup_cb (gpointer fd_ptr)
+-{
+-	int fd = GPOINTER_TO_INT (fd_ptr);
+-	int flags;
+-
+-	flags = fcntl (fd, F_GETFD);
+-	if (flags >= 0 && (flags & FD_CLOEXEC)) {
+-		flags &= ~FD_CLOEXEC;
+-		fcntl (fd, F_SETFD, flags);
+-	}
+-}
+-
+ static gchar *
+ compression_run (const gchar *uri,
+                  PpsCompressionType type,
+                  gboolean compress,
+                  GError **error)
+ {
+-	gchar *argv[N_ARGS];
+ 	gchar *uri_dst = NULL;
+ 	g_autofree gchar *filename = NULL;
+ 	g_autofree gchar *filename_dst = NULL;
+ 	g_autofree gchar *cmd = NULL;
+-	gint fd, pout;
+-	GError *err = NULL;
++	g_autoptr (GSubprocessLauncher) launcher = NULL;
++	g_autoptr (GSubprocess) process = NULL;
++	GStatBuf statbuf;
++	gint fd;
+ 
+ 	if (type == PPS_COMPRESSION_NONE)
+ 		return NULL;
+ 
++	if ((guint) type >= G_N_ELEMENTS (compressor_cmds)) {
++		g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
++		                     _ ("Unknown compression type"));
++		return NULL;
++	}
++
+ 	cmd = g_find_program_in_path (compressor_cmds[type]);
+ 	if (!cmd) {
+ 		/* FIXME: better error codes! */
+@@ -534,52 +525,22 @@ compression_run (const gchar *uri,
+ 	if (fd == -1)
+ 		return NULL;
+ 
+-	argv[0] = cmd;
+-	argv[1] = compress ? (char *) "-c" : (char *) "-cd";
+-	argv[2] = filename;
+-	argv[3] = NULL;
+-
+-	if (g_spawn_async_with_pipes (NULL, argv, NULL,
+-	                              G_SPAWN_STDERR_TO_DEV_NULL,
+-	                              compression_child_setup_cb, GINT_TO_POINTER (fd),
+-	                              NULL,
+-	                              NULL, &pout, NULL, &err)) {
+-		g_autoptr (GIOChannel) in = NULL;
+-		g_autoptr (GIOChannel) out = NULL;
+-		gchar buf[BUFFER_SIZE];
+-		GIOStatus read_st, write_st;
+-		gsize bytes_read, bytes_written;
+-
+-		in = g_io_channel_unix_new (pout);
+-		g_io_channel_set_encoding (in, NULL, NULL);
+-		out = g_io_channel_unix_new (fd);
+-		g_io_channel_set_encoding (out, NULL, NULL);
+-
+-		do {
+-			read_st = g_io_channel_read_chars (in, buf,
+-			                                   BUFFER_SIZE,
+-			                                   &bytes_read,
+-			                                   error);
+-			if (read_st == G_IO_STATUS_NORMAL) {
+-				write_st = g_io_channel_write_chars (out, buf,
+-				                                     bytes_read,
+-				                                     &bytes_written,
+-				                                     error);
+-				if (write_st == G_IO_STATUS_ERROR)
+-					break;
+-			} else if (read_st == G_IO_STATUS_ERROR) {
+-				break;
+-			}
+-		} while (bytes_read > 0);
++	/* A compressor may write partial data before failing. Only use the
++	 * temporary file after the child has exited successfully. */
++	launcher = g_subprocess_launcher_new (G_SUBPROCESS_FLAGS_STDERR_SILENCE);
++	g_subprocess_launcher_take_stdout_fd (launcher, fd);
++	process = g_subprocess_launcher_spawn (launcher, error, cmd,
++	                                      compress ? "-c" : "-cd", filename, NULL);
++	if (process && g_subprocess_wait_check (process, NULL, error)) {
++		if (g_stat (filename_dst, &statbuf) == -1 || statbuf.st_size == 0)
++			g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
++			             _ ("The %s command produced no output"), compressor_cmds[type]);
++		else
++			uri_dst = g_filename_to_uri (filename_dst, NULL, error);
+ 	}
+ 
+-	close (fd);
+-
+-	if (err) {
+-		g_propagate_error (error, err);
+-	} else {
+-		uri_dst = g_filename_to_uri (filename_dst, NULL, error);
+-	}
++	if (!uri_dst)
++		g_unlink (filename_dst);
+ 
+ 	return uri_dst;
+ }
 diff --git a/libview/meson.build b/libview/meson.build
 index 3124aef..e537a5e 100644
 --- a/libview/meson.build
@@ -75,31 +216,128 @@ index 7927558..b1f6af8 100644
 +
  G_END_DECLS
 diff --git a/libview/pps-jobs.c b/libview/pps-jobs.c
-index 13f87bd..1b92891 100644
+index 13f87bd..03375df 100644
 --- a/libview/pps-jobs.c
 +++ b/libview/pps-jobs.c
-@@ -1128,6 +1128,7 @@ pps_job_save_run (PpsJob *job)
+@@ -1106,80 +1106,68 @@ pps_job_save_run (PpsJob *job)
+ {
+ 	PpsJobSave *job_save = PPS_JOB_SAVE (job);
+ 	PpsJobSavePrivate *priv = JOB_SAVE_GET_PRIVATE (job_save);
++	PpsDocument *document = pps_job_get_document (job);
+ 	gint fd;
+ 	g_autofree gchar *tmp_filename = NULL;
+ 	g_autofree gchar *tmp_uri = NULL;
++	g_autofree gchar *compressed_uri = NULL;
+ 	g_autoptr (GError) error = NULL;
++	GStatBuf statbuf;
++	gboolean saved = FALSE;
+ 
+ 	g_debug ("running save job: uri: %s, document_uri: %s",
+ 	         priv->uri, priv->document_uri);
+ 
+ 	fd = pps_mkstemp ("saveacopy.XXXXXX", &tmp_filename, &error);
+-	if (fd == -1) {
+-		pps_job_failed_from_error (job, error);
+-		return;
+-	}
++	if (fd == -1)
++		goto out;
+ 	close (fd);
+ 
+-	/* Save document to temp filename */
+ 	tmp_uri = g_filename_to_uri (tmp_filename, NULL, &error);
+-	if (tmp_uri != NULL) {
+-		pps_document_save (pps_job_get_document (job), tmp_uri, &error);
+-	}
++	if (!tmp_uri || !pps_document_save (document, tmp_uri, &error) || error)
++		goto out;
+ 
+-	if (error) {
+-		pps_job_failed_from_error (job, error);
+-		return;
++	if (g_stat (tmp_filename, &statbuf) == -1 || statbuf.st_size == 0) {
++		g_set_error_literal (&error, G_IO_ERROR, G_IO_ERROR_FAILED,
++		                     _ ("The document backend produced no output"));
++		goto out;
  	}
  
- 	if (error) {
-+		g_unlink (tmp_filename);
- 		pps_job_failed_from_error (job, error);
- 		return;
- 	}
-@@ -1151,11 +1152,8 @@ pps_job_save_run (PpsJob *job)
- 		uri_comp = pps_file_compress (tmp_uri, ctype, &error);
+-	/* If original document was compressed,
+-	 * compress it again before saving
+-	 */
+-	if (g_object_get_data (G_OBJECT (pps_job_get_document (job)), "uri-uncompressed")) {
+-		PpsCompressionType ctype = PPS_COMPRESSION_NONE;
+-		const gchar *ext;
+-		gchar *uri_comp;
+-
+-		ext = g_strrstr (priv->document_uri, ".gz");
+-		if (ext && g_ascii_strcasecmp (ext, ".gz") == 0)
+-			ctype = PPS_COMPRESSION_GZIP;
++	/* Preserve the compression detected at load time even if the URI
++	 * has no recognizable suffix (for example, a downloaded copy). */
++	if (g_object_get_data (G_OBJECT (document), "uri-uncompressed")) {
++		PpsCompressionType type = GPOINTER_TO_INT (
++		    g_object_get_data (G_OBJECT (document), "pps-compression-type"));
++		compressed_uri = pps_file_compress (tmp_uri, type, &error);
++		if (!compressed_uri || error) {
++			if (!error)
++				g_set_error_literal (&error, G_IO_ERROR, G_IO_ERROR_FAILED,
++				                     _ ("Failed to compress the document"));
++			goto out;
++		}
++	}
+ 
+-		ext = g_strrstr (priv->document_uri, ".bz2");
+-		if (ext && g_ascii_strcasecmp (ext, ".bz2") == 0)
+-			ctype = PPS_COMPRESSION_BZIP2;
++	saved = pps_xfer_uri_simple (compressed_uri ? compressed_uri : tmp_uri, priv->uri, &error);
+ 
+-		uri_comp = pps_file_compress (tmp_uri, ctype, &error);
++out:
++	if (tmp_filename)
  		g_unlink (tmp_filename);
++	if (compressed_uri)
++		pps_tmp_uri_unlink (compressed_uri);
  
 -		if (!uri_comp || error) {
 -			tmp_uri = NULL;
 -		} else {
 -			tmp_uri = uri_comp;
 -		}
-+		g_free (tmp_uri);
-+		tmp_uri = uri_comp;
+-	}
+-
+-	if (error) {
++	if (!saved || error) {
++		if (!error)
++			g_set_error_literal (&error, G_IO_ERROR, G_IO_ERROR_FAILED,
++			                     _ ("Failed to save the document"));
+ 		pps_job_failed_from_error (job, error);
+ 		return;
  	}
  
- 	if (error) {
+-	if (!tmp_uri)
+-		return;
+-
+-	pps_xfer_uri_simple (tmp_uri, priv->uri, &error);
+-	pps_tmp_uri_unlink (tmp_uri);
+-
+-	/* Copy the metadata from the original file */
+-	if (!error) {
+-		/* Ignore errors here. Failure to copy metadata is not a hard error */
++	/* Only a separate copy needs the original's metadata. Avoid a second
++	 * round trip to a remote destination for an in-place save. */
++	if (g_strcmp0 (priv->document_uri, priv->uri) != 0)
+ 		pps_file_copy_metadata (priv->document_uri, priv->uri, NULL);
+-	}
+-
+-	if (error) {
+-		pps_job_failed_from_error (job, error);
+-	} else {
+-		pps_job_succeeded (job);
+-	}
++	pps_job_succeeded (job);
+ }
+ 
+ static void
 diff --git a/libview/pps-view.c b/libview/pps-view.c
 index c0453dd..5195b2b 100644
 --- a/libview/pps-view.c
@@ -151,10 +389,10 @@ index 467a713..02cf398 100644
  void pps_view_set_annotations_context (PpsView *view,
 diff --git a/libview/tests/downstream/meson.build b/libview/tests/downstream/meson.build
 new file mode 100644
-index 0000000..d2b51f1
+index 0000000..9b82bf2
 --- /dev/null
 +++ b/libview/tests/downstream/meson.build
-@@ -0,0 +1,26 @@
+@@ -0,0 +1,33 @@
 +fixture = source_root / 'test-data/utf16le-annot.pdf'
 +regression_env = environment()
 +regression_env.set('PPS_BACKENDS_DIR', build_root / 'libdocument/backend')
@@ -180,6 +418,13 @@ index 0000000..d2b51f1
 +    c_args: ['-DPAPERS_COMPILATION'],
 +  )
 +  test(name, regression, args: options[1], env: regression_env)
++  if name == 'save-reload'
++    foreach command : ['gzip', 'bzip2', 'xz']
++      if find_program(command, required: false).found()
++        test(name + '-' + command, regression, args: [fixture, command], env: regression_env)
++      endif
++    endforeach
++  endif
 +endforeach
 diff --git a/libview/tests/downstream/test-annotation-lifecycle.c b/libview/tests/downstream/test-annotation-lifecycle.c
 new file mode 100644
@@ -562,12 +807,13 @@ index 0000000..cc299ab
 +}
 diff --git a/libview/tests/downstream/test-save-reload.c b/libview/tests/downstream/test-save-reload.c
 new file mode 100644
-index 0000000..7889713
+index 0000000..b75da06
 --- /dev/null
 +++ b/libview/tests/downstream/test-save-reload.c
-@@ -0,0 +1,74 @@
+@@ -0,0 +1,152 @@
 +#include <papers-view.h>
 +#include <papers-document.h>
++#include <glib/gstdio.h>
 +static gboolean loaded;
 +static void on_loaded (PpsAnnotationsContext *ctx, gpointer data) { loaded = TRUE; }
 +static void wait_loaded (void) {
@@ -585,18 +831,63 @@ index 0000000..7889713
 +    g_assert_nonnull (doc);
 +    g_assert_true (pps_document_load (doc, uri, &error));
 +    g_assert_no_error (error);
-+    return g_object_ref_sink (doc);
++    return doc;
++}
++static void on_finished (PpsJob *job, guint *signals) {
++    (*signals)++;
++}
++static void save (PpsDocument *doc, const char *uri, gboolean expect_success) {
++    g_autoptr (PpsJob) job = pps_job_save_new (doc, uri, uri);
++    g_autoptr (GError) error = NULL;
++    guint signals = 0;
++    g_signal_connect (job, "finished", G_CALLBACK (on_finished), &signals);
++    pps_job_run (job);
++    g_assert_true (pps_job_is_finished (job));
++    while (g_main_context_iteration (NULL, FALSE));
++    g_assert_cmpuint (signals, ==, 1);
++    g_assert_cmpint (pps_job_is_succeeded (job, &error), ==, expect_success);
++    if (expect_success)
++        g_assert_no_error (error);
++    else
++        g_assert_nonnull (error);
 +}
 +int main (int argc, char **argv) {
-+    g_assert_cmpint (argc, ==, 2);
-+    g_assert_true (pps_init ());
++    g_assert_true (argc == 2 || argc == 3);
 +    GError *error = NULL;
 +    g_autofree char *dir = g_dir_make_tmp ("papers-save-regression-XXXXXX", &error);
 +    g_assert_no_error (error);
-+    g_autofree char *path = g_build_filename (dir, "copy.pdf", NULL);
++    const char *name = "copy.pdf";
++    PpsCompressionType type = PPS_COMPRESSION_NONE;
++    if (argc == 3) {
++        if (g_str_equal (argv[2], "xz")) {
++            name = "copy.pdf.xz";
++            type = PPS_COMPRESSION_LZMA;
++            /* Install failing xz commands here only during the failure tests. */
++            g_autofree char *search_path = g_strjoin (G_SEARCHPATH_SEPARATOR_S, dir, g_getenv ("PATH"), NULL);
++            g_assert_true (g_setenv ("PATH", search_path, TRUE));
++        } else if (g_str_equal (argv[2], "gzip")) {
++            name = "copy.pdf.gz";
++            type = PPS_COMPRESSION_GZIP;
++        } else {
++            g_assert_cmpstr (argv[2], ==, "bzip2");
++            name = "copy.pdf.bz2";
++            type = PPS_COMPRESSION_BZIP2;
++        }
++    }
++    g_assert_true (pps_init ());
++    g_autofree char *path = g_build_filename (dir, name, NULL);
 +    g_autoptr (GFile) source = g_file_new_for_path (argv[1]);
 +    g_autoptr (GFile) copy = g_file_new_for_path (path);
-+    g_assert_true (g_file_copy (source, copy, G_FILE_COPY_NONE, NULL, NULL, NULL, &error));
++    if (type != PPS_COMPRESSION_NONE) {
++        g_autofree char *source_uri = g_file_get_uri (source);
++        g_autofree char *compressed_uri = pps_file_compress (source_uri, type, &error);
++        g_assert_no_error (error);
++        g_assert_nonnull (compressed_uri);
++        g_autoptr (GFile) compressed = g_file_new_for_uri (compressed_uri);
++        g_assert_true (g_file_move (compressed, copy, G_FILE_COPY_NONE, NULL, NULL, NULL, &error));
++    } else {
++        g_assert_true (g_file_copy (source, copy, G_FILE_COPY_NONE, NULL, NULL, NULL, &error));
++    }
 +    g_assert_no_error (error);
 +    g_autofree char *uri = g_file_get_uri (copy);
 +    PpsAnnotationModel *annotation_model = pps_annotation_model_new ();
@@ -613,16 +904,43 @@ index 0000000..7889713
 +        PpsPoint p = { 40, 40 + cycle * 25 };
 +        GdkRGBA color = { 0, 0, 0, 1 };
 +        PpsAnnotation *a = g_object_ref (pps_annotations_context_add_annotation_sync (ctx, 0, PPS_ANNOTATION_TYPE_FREE_TEXT, &p, &p, &color, NULL));
-+        pps_annotation_set_contents (a, "save regression");
-+        PpsJob *job = pps_job_save_new (doc, uri, uri);
-+        pps_job_run (job);
-+        g_assert_true (pps_job_is_succeeded (job, &error));
-+        g_assert_no_error (error);
++        g_autofree char *contents = g_strdup_printf ("save regression %d", cycle);
++        pps_annotation_set_contents (a, contents);
++        if (type == PPS_COMPRESSION_LZMA && cycle == 2) {
++            g_autoptr (GBytes) before = g_file_load_bytes (copy, NULL, NULL, &error);
++            g_assert_no_error (error);
++            /* A missing type makes pps_file_compress return NULL without an error. */
++            gpointer compression = g_object_steal_data (G_OBJECT (doc), "pps-compression-type");
++            save (doc, uri, FALSE);
++            g_object_set_data (G_OBJECT (doc), "pps-compression-type", compression);
++
++            /* Neither a partial stream nor empty output may replace the PDF. */
++            g_autofree char *xz = g_build_filename (dir, "xz", NULL);
++            const char *scripts[] = { "#!/bin/sh\nprintf partial\nexit 1\n", "#!/bin/sh\nexit 0\n" };
++            for (guint i = 0; i < G_N_ELEMENTS (scripts); i++) {
++                g_assert_true (g_file_set_contents (xz, scripts[i], -1, &error));
++                g_assert_no_error (error);
++                g_assert_cmpint (g_chmod (xz, 0700), ==, 0);
++                save (doc, uri, FALSE);
++                g_assert_cmpint (g_unlink (xz), ==, 0);
++            }
++            g_autoptr (GBytes) after = g_file_load_bytes (copy, NULL, NULL, &error);
++            g_assert_no_error (error);
++            g_assert_true (g_bytes_equal (before, after));
++        }
++        save (doc, uri, TRUE);
 +        PpsDocument *next = open_doc (uri);
 +        loaded = FALSE;
 +        pps_document_model_set_document (model, next);
 +        wait_loaded ();
 +        g_assert_cmpuint (g_list_model_get_n_items (annots), ==, count + cycle);
++        gboolean found = FALSE;
++        for (guint i = 0; i < g_list_model_get_n_items (annots); i++) {
++            g_autoptr (PpsAnnotation) saved = g_list_model_get_item (annots, i);
++            if (g_strcmp0 (pps_annotation_get_contents (saved), contents) == 0)
++                found = TRUE;
++        }
++        g_assert_true (found);
 +        /* A delayed old-widget removal must not alter the reloaded document. */
 +        pps_annotations_context_remove_annotation (ctx, a);
 +        g_assert_false (pps_document_get_modified (next));
@@ -630,13 +948,18 @@ index 0000000..7889713
 +        g_object_unref (a);
 +        g_object_unref (doc);
 +        doc = next;
-+        g_object_unref (job);
 +    }
++    g_object_unref (doc);
++    g_object_unref (undo);
++    g_object_unref (model);
++    g_object_unref (ctx);
++    g_object_unref (annotation_model);
 +    g_assert_true (g_file_delete (copy, NULL, &error));
 +    g_assert_no_error (error);
 +    g_autoptr (GFile) directory = g_file_new_for_path (dir);
 +    g_assert_true (g_file_delete (directory, NULL, &error));
 +    g_assert_no_error (error);
++    pps_shutdown ();
 +    g_print ("PASS: three in-place JobSave/reopen cycles; annotation counts and stale-removal protection verified\n");
 +    return 0;
 +}
@@ -853,7 +1176,7 @@ index 2f9ba38..ec63f4f 100644
  
      Adw.ShortcutsItem {
 diff --git a/shell/src/document_view.rs b/shell/src/document_view.rs
-index aad7da7..8bb24a9 100644
+index aad7da7..eccfa5a 100644
 --- a/shell/src/document_view.rs
 +++ b/shell/src/document_view.rs
 @@ -166,6 +166,9 @@ mod imp {
@@ -866,6 +1189,15 @@ index aad7da7..8bb24a9 100644
          pub(super) close_after_print: Cell<bool>,
          pub(super) modified: Cell<bool>,
          pub(super) progress_cancellable: RefCell<Option<gio::Cancellable>>,
+@@ -173,7 +176,7 @@ mod imp {
+         // Signal handlers
+         pub(super) modified_handler_id: RefCell<Option<SignalHandlerId>>,
+ 
+-        // Loaders
++        // The user's file. The backend may have loaded a temporary copy.
+         pub(super) file: RefCell<Option<gio::File>>,
+ 
+         // Print queue
 @@ -205,6 +208,7 @@ mod imp {
  
          // Job
@@ -979,6 +1311,21 @@ index aad7da7..8bb24a9 100644
      pub fn set_filenames(&self, display_name: &str, edit_name: &str) {
          self.imp().set_filenames(display_name, edit_name);
      }
+@@ -940,11 +970,13 @@ impl PpsDocumentView {
+     pub fn open_document(
+         &self,
+         document: &Document,
++        file: &gio::File,
+         metadata: Option<&papers_view::Metadata>,
+         dest: Option<&LinkDest>,
+         mode: WindowRunMode,
+     ) {
+-        self.imp().open_document(document, metadata, dest, mode);
++        self.imp()
++            .open_document(document, file, metadata, dest, mode);
+     }
+ 
+     pub fn reload_document(&self, document: Option<&Document>) {
 diff --git a/shell/src/document_view/actions.rs b/shell/src/document_view/actions.rs
 index 5048220..61997e5 100644
 --- a/shell/src/document_view/actions.rs
@@ -1014,7 +1361,7 @@ index 5048220..61997e5 100644
  
      fn cmd_save_image_as(&self) {
 diff --git a/shell/src/document_view/io.rs b/shell/src/document_view/io.rs
-index ebb486a..c9c6184 100644
+index ebb486a..d9360dc 100644
 --- a/shell/src/document_view/io.rs
 +++ b/shell/src/document_view/io.rs
 @@ -35,18 +35,6 @@ impl imp::PpsDocumentView {
@@ -1036,7 +1383,26 @@ index ebb486a..c9c6184 100644
      pub(super) fn reload_document(&self, document: Option<&Document>) {
          self.set_document(document);
  
-@@ -248,6 +236,12 @@ impl imp::PpsDocumentView {
+@@ -64,6 +52,7 @@ impl imp::PpsDocumentView {
+     pub(super) fn open_document(
+         &self,
+         document: &Document,
++        file: &gio::File,
+         metadata: Option<&papers_view::Metadata>,
+         dest: Option<&LinkDest>,
+         mode: WindowRunMode,
+@@ -74,9 +63,7 @@ impl imp::PpsDocumentView {
+ 
+         self.metadata.replace(metadata.cloned());
+ 
+-        let file = document.uri().map(|uri| gio::File::for_uri(&uri));
+-
+-        self.file.replace(file);
++        self.file.replace(Some(file.clone()));
+ 
+         self.setup_model_from_metadata();
+         self.set_document(Some(document));
+@@ -248,6 +235,12 @@ impl imp::PpsDocumentView {
              return;
          }
  
@@ -1049,7 +1415,7 @@ index ebb486a..c9c6184 100644
          self.model.set_document(document);
  
          self.set_message_area(None);
-@@ -298,8 +292,10 @@ impl imp::PpsDocumentView {
+@@ -298,8 +291,10 @@ impl imp::PpsDocumentView {
          let id = document.connect_modified_notify(glib::clone!(
              #[weak(rename_to = obj)]
              self,
@@ -1062,7 +1428,7 @@ index ebb486a..c9c6184 100644
              }
          ));
  
-@@ -362,78 +358,168 @@ impl imp::PpsDocumentView {
+@@ -362,78 +357,168 @@ impl imp::PpsDocumentView {
          self.obj().native().and_downcast::<gtk::Window>().unwrap()
      }
  
@@ -1290,6 +1656,19 @@ index ebb486a..c9c6184 100644
                  }
              }
          ));
+@@ -913,3 +998,12 @@ impl imp::PpsDocumentView {
+         }
+     }
+ }
++
++#[cfg(test)]
++impl PpsDocumentView {
++    // Exercise the same job as accepting a Save As destination without
++    // interacting with the desktop file picker.
++    pub(crate) fn save_copy_to(&self, file: &gio::File) {
++        self.imp().start_save_job(file, true);
++    }
++}
 diff --git a/shell/src/document_view/print.rs b/shell/src/document_view/print.rs
 index 398a88d..22252b6 100644
 --- a/shell/src/document_view/print.rs
@@ -1311,7 +1690,7 @@ index 398a88d..22252b6 100644
              ));
          }
 diff --git a/shell/src/document_view/signals.rs b/shell/src/document_view/signals.rs
-index 9d0ff27..df6534b 100644
+index 9d0ff27..da30d48 100644
 --- a/shell/src/document_view/signals.rs
 +++ b/shell/src/document_view/signals.rs
 @@ -11,6 +11,7 @@ impl imp::PpsDocumentView {
@@ -1339,6 +1718,43 @@ index 9d0ff27..df6534b 100644
                  } else {
                      self.close_after_print.set(true);
                  }
+@@ -216,15 +218,16 @@ impl imp::PpsDocumentView {
+             // Not a valid uri, assume https if it starts with www
+             format!("https://{uri}")
+         } else {
+-            let relative_path = glib::Uri::unescape_string(&uri, None).unwrap();
+-
+-            let path = self
+-                .file()
+-                .and_then(|f| f.path())
+-                .unwrap()
+-                .with_file_name(relative_path);
+-
+-            glib::filename_to_uri(path, None).unwrap().to_string()
++            let Some(parent) = self.file().and_then(|f| f.parent()) else {
++                return;
++            };
++            let Some(relative_path) = glib::Uri::unescape_string(&uri, None) else {
++                return;
++            };
++            parent
++                .resolve_relative_path(relative_path)
++                .uri()
++                .to_string()
+         };
+ 
+         debug!("Launch external uri: {uri}");
+@@ -252,7 +255,9 @@ impl imp::PpsDocumentView {
+         } else if PathBuf::from(&filename).is_absolute() {
+             glib::filename_to_uri(&filename, None).unwrap().to_string()
+         } else {
+-            let file = self.file().and_then(|f| f.parent()).unwrap();
++            let Some(file) = self.file().and_then(|f| f.parent()) else {
++                return;
++            };
+             let target = file.resolve_relative_path(&filename);
+             target.uri().to_string()
+         };
 diff --git a/shell/src/file_monitor.rs b/shell/src/file_monitor.rs
 index ffe20b5..34e7257 100644
 --- a/shell/src/file_monitor.rs
@@ -1583,7 +1999,7 @@ index db1bc7b..059d729 100644
  cargo_clippy = find_program('cargo-clippy', required: false)
  if cargo_clippy.found()
 diff --git a/shell/src/window.rs b/shell/src/window.rs
-index aec51d4..9edfcd4 100644
+index aec51d4..3587bc0 100644
 --- a/shell/src/window.rs
 +++ b/shell/src/window.rs
 @@ -8,7 +8,7 @@ use glib::closure_local;
@@ -1595,7 +2011,17 @@ index aec51d4..9edfcd4 100644
  use papers_view::JobLoad;
  use papers_view::JobPriority;
  use papers_view::SizingMode;
-@@ -132,10 +132,6 @@ mod imp {
+@@ -70,9 +70,6 @@ mod imp {
+         pub(super) local_path: RefCell<Option<PathBuf>>,
+         pub(super) file: RefCell<Option<gio::File>>,
+ 
+-        // Reload
+-        pub(super) uri_mtime: Cell<i64>,
+-
+         // Job
+         pub(super) load_job: RefCell<Option<papers_view::JobLoad>>,
+         pub(super) load_job_handler: RefCell<Option<glib::SignalHandlerId>>,
+@@ -132,10 +129,6 @@ mod imp {
                  return glib::Propagation::Stop;
              }
  
@@ -1606,7 +2032,7 @@ index aec51d4..9edfcd4 100644
              self.parent_close_request()
          }
      }
-@@ -180,6 +176,20 @@ mod imp {
+@@ -180,6 +173,20 @@ mod imp {
              }
          }
  
@@ -1627,7 +2053,29 @@ index aec51d4..9edfcd4 100644
          fn set_mode(&self, mode: WindowRunMode) {
              if self.mode.get() == mode {
                  return;
-@@ -220,32 +230,8 @@ mod imp {
+@@ -210,42 +217,28 @@ mod imp {
+             let win = super::PpsWindow::new();
+             let imp = win.imp();
+             let document = self.document_view.model().document().unwrap();
++            let file = self.file.borrow().clone().unwrap();
+ 
++            // Both views save to the original and must suppress notifications
++            // from either view's writes. Only the loader owns the cache path.
++            imp.file.replace(Some(file.clone()));
++            imp.monitor.replace(self.monitor.borrow().clone());
+             imp.document_view.set_filenames(display_name, edit_name);
+-            imp.document_view
+-                .open_document(&document, metadata, dest, WindowRunMode::Normal);
++            imp.document_view.open_document(
++                &document,
++                &file,
++                metadata,
++                dest,
++                WindowRunMode::Normal,
++            );
+             imp.set_mode(WindowRunMode::Normal);
+ 
+             win.set_default_size(self.obj().width(), self.obj().height());
              win.present();
          }
  
@@ -1661,12 +2109,161 @@ index aec51d4..9edfcd4 100644
                  return false;
              };
              let secondary_text_command =
-@@ -771,11 +757,22 @@ mod imp {
+@@ -482,7 +475,6 @@ mod imp {
+             );
+ 
+             self.clear_local_uri();
+-            self.uri_mtime.set(0);
          }
  
-         fn file_changed(&self) {
-+            let monitor = self.monitor.borrow().clone();
-+            let generation = monitor.as_ref().map(PpsFileMonitor::generation);
+         async fn remote_file_copy_ready(
+@@ -497,22 +489,6 @@ mod imp {
+                     .unwrap()
+                     .scheduler_push_job(JobPriority::PriorityNone);
+ 
+-                if let Ok(info) = source
+-                    .query_info_future(
+-                        gio::FILE_ATTRIBUTE_TIME_MODIFIED,
+-                        gio::FileQueryInfoFlags::NONE,
+-                        glib::Priority::DEFAULT,
+-                    )
+-                    .await
+-                {
+-                    let mtime = info
+-                        .modification_date_time()
+-                        .map(|datetime| datetime.to_unix())
+-                        .unwrap_or_default();
+-
+-                    self.uri_mtime.set(mtime);
+-                }
+-
+                 return;
+             };
+ 
+@@ -543,17 +519,15 @@ mod imp {
+                     // it helps to resolve some mime types, say cbz.
+                     let base_name = self.edit_name.borrow().clone();
+                     let template = format!("document.XXXXXX-{base_name}");
+-                    match papers_document::mkstemp(&template) {
+-                        Ok((_, temp_file)) => {
+-                            let file = gio::File::for_path(&temp_file);
+-
++                    match papers_document::mkstemp_file(&template) {
++                        Ok(file) => {
+                             self.load_job
+                                 .borrow()
+                                 .as_ref()
+                                 .unwrap()
+                                 .set_uri(&file.uri());
+ 
+-                            self.local_path.replace(Some(temp_file));
++                            self.local_path.replace(file.path());
+                         }
+                         Err(e) => {
+                             self.error_message(Some(&e), &gettext("Failed to Load Remote File."));
+@@ -687,6 +661,10 @@ mod imp {
+             };
+ 
+             let uri = file.uri();
++            let Some(monitor) = self.monitor.borrow().clone() else {
++                return;
++            };
++            let generation = monitor.generation();
+ 
+             let job = JobLoad::new();
+             job.set_uri(&uri);
+@@ -695,7 +673,8 @@ mod imp {
+                 #[weak(rename_to = obj)]
+                 self,
+                 move |job| {
+-                    if job.is_succeeded().is_err() {
++                    // A second view can start a save while this load is running.
++                    if !obj.reload_is_current(&monitor, generation) || job.is_succeeded().is_err() {
+                         obj.clear_reload_job();
+                         obj.dest.take();
+                         return;
+@@ -714,16 +693,29 @@ mod imp {
+             self.reload_job_handler.replace(Some(id));
+         }
+ 
+-        async fn copy_and_reload_local(&self, remote: &gio::File) {
++        async fn reload_remote(&self) {
++            let Some(remote) = self.file.borrow().clone() else {
++                return;
++            };
++            let Some(monitor) = self.monitor.borrow().clone() else {
++                return;
++            };
++            let generation = monitor.generation();
+             let target = gio::File::for_path(self.local_path.borrow().as_ref().unwrap());
+ 
++            // In-place saves update the original, not the download. A stale
++            // cache is unsafe even if the server's mtime has not advanced.
+             let (result, _) = remote.copy_future(
+                 &target,
+                 gio::FileCopyFlags::OVERWRITE,
+                 glib::Priority::DEFAULT,
+             );
+ 
+-            if let Err(e) = result.await {
++            let result = result.await;
++            if !self.reload_is_current(&monitor, generation) {
++                return;
++            }
++            if let Err(e) = result {
+                 if !e.matches(gio::IOErrorEnum::Cancelled) {
+                     self.error_message(Some(&e), &gettext("Failed to Reload Document."));
+                 }
+@@ -732,33 +724,6 @@ mod imp {
+             }
+         }
+ 
+-        async fn reload_remote(&self) {
+-            let Some(remote) = self.file.borrow().clone() else {
+-                return;
+-            };
+-
+-            // Reload the remote uri only if it has changed
+-            if let Ok(info) = remote
+-                .query_info_future(
+-                    gio::FILE_ATTRIBUTE_TIME_MODIFIED,
+-                    gio::FileQueryInfoFlags::NONE,
+-                    glib::Priority::DEFAULT,
+-                )
+-                .await
+-                && let Some(time) = info.modification_date_time()
+-            {
+-                let mtime = time.to_unix();
+-
+-                if self.uri_mtime.get() != mtime {
+-                    // Remote file has changed
+-                    self.uri_mtime.set(mtime);
+-                    self.copy_and_reload_local(&remote).await;
+-                }
+-            }
+-
+-            self.reload_local();
+-        }
+-
+         async fn reload_document(&self) {
+             self.clear_reload_job();
+             self.dest.take();
+@@ -770,12 +735,27 @@ mod imp {
+             }
+         }
+ 
+-        fn file_changed(&self) {
++        fn reload_is_current(&self, monitor: &PpsFileMonitor, generation: u64) -> bool {
++            self.monitor.borrow().as_ref() == Some(monitor)
++                && !monitor.is_suspended()
++                && monitor.generation() == generation
++        }
++
++        fn file_changed(&self, monitor: PpsFileMonitor) {
++            let generation = monitor.generation();
++            if !self.reload_is_current(&monitor, generation) {
++                return;
++            }
              if !self.check_document_modified_reload() {
                  glib::spawn_future_local(glib::clone!(
                      #[weak(rename_to = obj)]
@@ -1674,17 +2271,125 @@ index aec51d4..9edfcd4 100644
                      async move {
 +                        // A save or a new document may have superseded this
 +                        // notification before the queued future starts.
-+                        if *obj.monitor.borrow() != monitor
-+                            || monitor.as_ref().is_some_and(|monitor| {
-+                                monitor.is_suspended() || Some(monitor.generation()) != generation
-+                            })
-+                        {
++                        if !obj.reload_is_current(&monitor, generation) {
 +                            return;
 +                        }
                          obj.reload_document().await;
                      }
                  ));
-@@ -1297,6 +1294,13 @@ impl PpsWindow {
+@@ -826,8 +806,23 @@ mod imp {
+             file: &impl IsA<gio::File>,
+             dest: Option<&papers_document::LinkDest>,
+             mode: Option<WindowRunMode>,
++        ) {
++            // Try to use FUSE-backed files if possible to avoid downloading.
++            let local_uri = file
++                .path()
++                .and_then(|p| glib::filename_to_uri(p, None).ok());
++            self.open_with_local_uri(file.as_ref(), local_uri, dest, mode);
++        }
++
++        pub(super) fn open_with_local_uri(
++            &self,
++            file: &gio::File,
++            local_uri: Option<glib::GString>,
++            dest: Option<&papers_document::LinkDest>,
++            mode: Option<WindowRunMode>,
+         ) {
+             self.clear_load_job();
++            self.clear_reload_job();
+             self.clear_local_uri();
+ 
+             self.dest.replace(dest.cloned());
+@@ -840,27 +835,20 @@ mod imp {
+                 closure_local!(
+                     #[weak_allow_none(rename_to = obj)]
+                     self,
+-                    move |_: glib::Object| {
++                    move |monitor: PpsFileMonitor| {
+                         if let Some(obj) = obj {
+-                            obj.file_changed();
++                            obj.file_changed(monitor);
+                         }
+                     }
+                 ),
+             );
+             self.monitor.replace(Some(monitor));
+ 
+-            // Try to use FUSE-backed files if possible to avoid downloading
+-            let path = file
+-                .path()
+-                .and_then(|p| glib::filename_to_uri(p, None).ok());
+             let file_uri = file.uri();
+-            let uri = path
+-                .as_ref()
+-                .map(|gs| gs.as_str())
+-                .unwrap_or(file_uri.as_str());
++            let uri = local_uri.as_ref().unwrap_or(&file_uri);
+ 
+-            self.set_filenames(file.as_ref());
+-            self.init_metadata_with_default_values(file.as_ref());
++            self.set_filenames(file);
++            self.init_metadata_with_default_values(file);
+ 
+             self.setup_window_size();
+ 
+@@ -896,6 +884,7 @@ mod imp {
+ 
+                             obj.document_view.open_document(
+                                 &document,
++                                obj.file.borrow().as_ref().unwrap(),
+                                 obj.metadata.borrow().clone().as_ref(),
+                                 dest.as_ref(),
+                                 pending_mode,
+@@ -990,7 +979,7 @@ mod imp {
+             self.load_job.replace(Some(load_job.clone()));
+             self.load_job_handler.replace(Some(id));
+ 
+-            self.file.replace(Some(file.clone().into()));
++            self.file.replace(Some(file.clone()));
+ 
+             let file = file.clone();
+ 
+@@ -1027,8 +1016,8 @@ mod imp {
+ 
+                     // If the file doesn't have a normal local path or if it's remote file,
+                     // then copy it locally before opening to avoid permission or access problems.
+-                    if path.is_none() || is_gvfs {
+-                        obj.load_remote_file(file.as_ref()).await;
++                    if local_uri.is_none() || is_gvfs {
++                        obj.load_remote_file(&file).await;
+                     } else {
+                         // File appears to be local, but verify it's actually seekable.
+                         // Some FUSE-backed GVFS filesystems may provide paths but still have seekability issues
+@@ -1038,7 +1027,7 @@ mod imp {
+                             Ok(stream) => {
+                                 // Check If the stream doesn’t support seeking at all, then treat it as remote.
+                                 if !stream.can_seek() {
+-                                    return obj.load_remote_file(file.as_ref()).await;
++                                    return obj.load_remote_file(&file).await;
+                                 }
+ 
+                                 // Verify that G_SEEK_END works because
+@@ -1048,7 +1037,7 @@ mod imp {
+                                     .seek(0, glib::SeekType::End, gio::Cancellable::NONE)
+                                     .is_err()
+                                 {
+-                                    return obj.load_remote_file(file.as_ref()).await;
++                                    return obj.load_remote_file(&file).await;
+                                 }
+ 
+                                 // If stream is properly seekable, load directly
+@@ -1058,7 +1047,7 @@ mod imp {
+                             }
+                             Err(_) => {
+                                 // If it failed to open stream, try copying to local
+-                                obj.load_remote_file(file.as_ref()).await;
++                                obj.load_remote_file(&file).await;
+                             }
+                         }
+                     }
+@@ -1297,6 +1286,13 @@ impl PpsWindow {
          self.imp().file.borrow().as_ref().map(|f| f.uri().into())
      }
  
@@ -1698,7 +2403,7 @@ index aec51d4..9edfcd4 100644
      pub fn open(
          &self,
          file: &gio::File,
-@@ -1339,3 +1343,351 @@ impl Default for PpsWindow {
+@@ -1339,3 +1335,528 @@ impl Default for PpsWindow {
          Self::new()
      }
  }
@@ -1900,6 +2605,145 @@ index aec51d4..9edfcd4 100644
 +        ));
 +    }
 +
++    fn downloaded_document_saves_to_original(app: &PpsApplication) {
++        // An optional shared scratch directory lets the same test exercise
++        // a real GVfs localtest:/// mount without any network credentials.
++        let shared = std::env::var_os("PAPERS_TEST_GVFS_DIR").map(PathBuf::from);
++        let dir = shared
++            .clone()
++            .unwrap_or_else(std::env::temp_dir)
++            .join(format!("papers-download-{}", std::process::id()));
++        std::fs::create_dir(&dir).unwrap();
++        let path = dir.join("original.pdf");
++        std::fs::write(&path, make_pdf()).unwrap();
++        let original = gio::File::for_path(&path);
++        let window = PpsWindow::new();
++        if shared.is_some() {
++            let remote = gio::File::for_uri(&original.uri().replacen("file:", "localtest:", 1));
++            assert!(remote.path().is_none());
++            window.open(&remote, None, None);
++        } else {
++            // Force the download path for an otherwise ordinary disposable PDF.
++            window
++                .imp()
++                .open_with_local_uri(&original, None, None, None);
++        }
++        window.present();
++        pump_until(|| window.document().is_some());
++        let cache = window.imp().local_path.borrow().clone().unwrap();
++        let document = window.document().unwrap();
++        let view = window.imp().document_view.clone();
++        let monitor = window.imp().monitor.borrow().clone().unwrap();
++        let save = document_shortcut(view.upcast_ref(), "<Ctrl>S", "doc.save");
++        assert_eq!(window.uri(), view.uri());
++        assert_eq!(document.uri(), Some(gio::File::for_path(&cache).uri()));
++        assert_ne!(window.uri().as_deref(), document.uri().as_deref());
++
++        let annotation = papers_document::AnnotationText::new(&document.page(4).unwrap());
++        annotation.set_label("Test author");
++        annotation.set_contents("downloaded");
++        document
++            .dynamic_cast_ref::<DocumentAnnotations>()
++            .unwrap()
++            .add_annotation(&annotation);
++        activate_shortcut(&save, &view);
++        assert!(monitor.is_suspended());
++        pump_until(|| !monitor.is_suspended());
++        assert!(view.modified_description().is_none());
++        let saved = Document::factory_get_document(&original.uri()).unwrap();
++        saved.load(&original.uri()).unwrap();
++        assert_eq!(
++            saved
++                .dynamic_cast_ref::<DocumentAnnotations>()
++                .unwrap()
++                .annotations(&saved.page(4).unwrap())
++                .len(),
++            1
++        );
++
++        // A second window shares the document and the original's monitor.
++        window.open_copy(None, None, "original.pdf", "original.pdf");
++        let other = app
++            .windows()
++            .into_iter()
++            .filter_map(|w| w.downcast::<PpsWindow>().ok())
++            .find(|w| w != &window && w.document().as_ref() == Some(&document))
++            .unwrap();
++        assert_eq!(window.uri(), other.uri());
++        let (forms, field) = text_field(&document);
++        forms.form_field_text_set_text(&field, "OtherWindow");
++        activate_shortcut(&save, &other.imp().document_view.get());
++        assert!(monitor.is_suspended());
++        pump_until(|| !monitor.is_suspended());
++        assert_saved_text(&original, "OtherWindow");
++        other.close();
++        assert!(cache.is_file());
++
++        // A failed transfer must leave the live edits available for Retry.
++        let backup = dir.join("backup.pdf");
++        forms.form_field_text_set_text(&field, "RetryDownload");
++        std::fs::rename(&path, &backup).unwrap();
++        std::fs::create_dir(&path).unwrap();
++        save_until_serialized(&save, &view, &document);
++        window.close();
++        pump_until(|| window.visible_dialog().is_some());
++        assert!(window.is_visible() && !monitor.is_suspended());
++        assert!(view.modified_description().is_some());
++        std::fs::remove_dir(&path).unwrap();
++        std::fs::rename(&backup, &path).unwrap();
++        window
++            .visible_dialog()
++            .and_downcast::<adw::AlertDialog>()
++            .unwrap()
++            .default_widget()
++            .and_downcast::<gtk::Button>()
++            .unwrap()
++            .emit_clicked();
++        pump_until(|| !monitor.is_suspended() && window.visible_dialog().is_none());
++        assert_saved_text(&original, "RetryDownload");
++        assert!(view.modified_description().is_none());
++
++        // A reload must fetch the updated original, not reopen the stale cache.
++        monitor.emit_by_name::<()>("changed", &[]);
++        pump_until(|| window.document().as_ref() != Some(&document));
++        let reloaded = window.document().unwrap();
++        let (forms, field) = text_field(&reloaded);
++        assert_eq!(
++            forms.form_field_text_get_text(&field).as_deref(),
++            Some("RetryDownload")
++        );
++        // Cancelling a second failed write must keep the close prompt and
++        // allow the user to recover to an independent destination.
++        forms.form_field_text_set_text(&field, "SeparateCopy");
++        std::fs::rename(&path, &backup).unwrap();
++        std::fs::create_dir(&path).unwrap();
++        save_until_serialized(&save, &view, &reloaded);
++        window.close();
++        pump_until(|| window.visible_dialog().is_some());
++        window.visible_dialog().unwrap().close();
++        pump_until(|| window.visible_dialog().is_none());
++        assert!(view.modified_description().is_some());
++        window.close();
++        pump_until(|| window.visible_dialog().is_some());
++        assert!(window.is_visible());
++        window.visible_dialog().unwrap().close();
++        pump_until(|| window.visible_dialog().is_none());
++        let copy = gio::File::for_path(dir.join("copy.pdf"));
++        view.save_copy_to(&copy);
++        window.close();
++        pump_until(|| !window.is_visible());
++        drop(window);
++        pump_until(|| !cache.exists());
++        std::fs::remove_dir(&path).unwrap();
++        std::fs::rename(&backup, &path).unwrap();
++        assert_saved_text(&original, "RetryDownload");
++        assert_saved_text(&copy, "SeparateCopy");
++        papers_view::Job::scheduler_wait();
++        std::fs::remove_file(path).unwrap();
++        std::fs::remove_file(copy.path().unwrap()).unwrap();
++        std::fs::remove_dir(dir).unwrap();
++    }
++
 +    #[test]
 +    fn in_place_save_keeps_document_page_and_scroll_and_external_reload_still_works() {
 +        gtk::init().unwrap();
@@ -1950,6 +2794,7 @@ index aec51d4..9edfcd4 100644
 +                .unwrap()
 +                .emit_by_name::<()>("changed", &[]);
 +            let annotation = papers_document::AnnotationText::new(&document.page(4).unwrap());
++            annotation.set_label("Test author");
 +            annotation.set_contents(&format!("save cycle {cycle}"));
 +            document
 +                .dynamic_cast_ref::<DocumentAnnotations>()
@@ -2046,6 +2891,43 @@ index aec51d4..9edfcd4 100644
 +        );
 +        pump_until(|| !window.is_visible());
 +        assert_saved_text(&file, "Second");
++        papers_view::Job::scheduler_wait();
++        std::fs::remove_file(path).unwrap();
++
++        downloaded_document_saves_to_original(&app);
++        if glib::find_program_in_path("xz").is_some() {
++            compressed_document_finishes_queued_saves_before_close();
++        }
++    }
++
++    fn compressed_document_finishes_queued_saves_before_close() {
++        let path = std::env::temp_dir().join(format!("papers-xz-{}.pdf", std::process::id()));
++        std::fs::write(&path, make_pdf()).unwrap();
++        assert!(
++            std::process::Command::new("xz")
++                .arg(&path)
++                .status()
++                .unwrap()
++                .success()
++        );
++        let path = path.with_extension("pdf.xz");
++        let file = gio::File::for_path(&path);
++        let window = PpsWindow::new();
++        window.open(&file, None, None);
++        window.present();
++        pump_until(|| window.document().is_some());
++        let document = window.document().unwrap();
++        let view = window.imp().document_view.clone();
++        let save = document_shortcut(view.upcast_ref(), "<Ctrl>S", "doc.save");
++        let (forms, field) = text_field(&document);
++        forms.form_field_text_set_text(&field, "First");
++        save_until_serialized(&save, &view, &document);
++        forms.form_field_text_set_text(&field, "Queued");
++        activate_shortcut(&save, &view);
++        window.close();
++        assert!(window.is_visible());
++        pump_until(|| !window.is_visible());
++        assert_saved_text(&file, "Queued");
 +        papers_view::Job::scheduler_wait();
 +        std::fs::remove_file(path).unwrap();
 +    }

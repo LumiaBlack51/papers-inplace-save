@@ -23,4 +23,11 @@ foreach name, options : regressions
     c_args: ['-DPAPERS_COMPILATION'],
   )
   test(name, regression, args: options[1], env: regression_env)
+  if name == 'save-reload'
+    foreach command : ['gzip', 'bzip2', 'xz']
+      if find_program(command, required: false).found()
+        test(name + '-' + command, regression, args: [fixture, command], env: regression_env)
+      endif
+    endforeach
+  endif
 endforeach

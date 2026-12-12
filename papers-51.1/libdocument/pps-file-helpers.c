@@ -483,38 +483,29 @@ static const char *compressor_cmds[] = {
 	"xz"
 };
 
-#define N_ARGS 4
-#define BUFFER_SIZE 1024
-
-static void
-compression_child_setup_cb (gpointer fd_ptr)
-{
-	int fd = GPOINTER_TO_INT (fd_ptr);
-	int flags;
-
-	flags = fcntl (fd, F_GETFD);
-	if (flags >= 0 && (flags & FD_CLOEXEC)) {
-		flags &= ~FD_CLOEXEC;
-		fcntl (fd, F_SETFD, flags);
-	}
-}
-
 static gchar *
 compression_run (const gchar *uri,
                  PpsCompressionType type,
                  gboolean compress,
                  GError **error)
 {
-	gchar *argv[N_ARGS];
 	gchar *uri_dst = NULL;
 	g_autofree gchar *filename = NULL;
 	g_autofree gchar *filename_dst = NULL;
 	g_autofree gchar *cmd = NULL;
-	gint fd, pout;
-	GError *err = NULL;
+	g_autoptr (GSubprocessLauncher) launcher = NULL;
+	g_autoptr (GSubprocess) process = NULL;
+	GStatBuf statbuf;
+	gint fd;
 
 	if (type == PPS_COMPRESSION_NONE)
 		return NULL;
+
+	if ((guint) type >= G_N_ELEMENTS (compressor_cmds)) {
+		g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
+		                     _ ("Unknown compression type"));
+		return NULL;
+	}
 
 	cmd = g_find_program_in_path (compressor_cmds[type]);
 	if (!cmd) {
@@ -534,52 +525,22 @@ compression_run (const gchar *uri,
 	if (fd == -1)
 		return NULL;
 
-	argv[0] = cmd;
-	argv[1] = compress ? (char *) "-c" : (char *) "-cd";
-	argv[2] = filename;
-	argv[3] = NULL;
-
-	if (g_spawn_async_with_pipes (NULL, argv, NULL,
-	                              G_SPAWN_STDERR_TO_DEV_NULL,
-	                              compression_child_setup_cb, GINT_TO_POINTER (fd),
-	                              NULL,
-	                              NULL, &pout, NULL, &err)) {
-		g_autoptr (GIOChannel) in = NULL;
-		g_autoptr (GIOChannel) out = NULL;
-		gchar buf[BUFFER_SIZE];
-		GIOStatus read_st, write_st;
-		gsize bytes_read, bytes_written;
-
-		in = g_io_channel_unix_new (pout);
-		g_io_channel_set_encoding (in, NULL, NULL);
-		out = g_io_channel_unix_new (fd);
-		g_io_channel_set_encoding (out, NULL, NULL);
-
-		do {
-			read_st = g_io_channel_read_chars (in, buf,
-			                                   BUFFER_SIZE,
-			                                   &bytes_read,
-			                                   error);
-			if (read_st == G_IO_STATUS_NORMAL) {
-				write_st = g_io_channel_write_chars (out, buf,
-				                                     bytes_read,
-				                                     &bytes_written,
-				                                     error);
-				if (write_st == G_IO_STATUS_ERROR)
-					break;
-			} else if (read_st == G_IO_STATUS_ERROR) {
-				break;
-			}
-		} while (bytes_read > 0);
+	/* A compressor may write partial data before failing. Only use the
+	 * temporary file after the child has exited successfully. */
+	launcher = g_subprocess_launcher_new (G_SUBPROCESS_FLAGS_STDERR_SILENCE);
+	g_subprocess_launcher_take_stdout_fd (launcher, fd);
+	process = g_subprocess_launcher_spawn (launcher, error, cmd,
+	                                      compress ? "-c" : "-cd", filename, NULL);
+	if (process && g_subprocess_wait_check (process, NULL, error)) {
+		if (g_stat (filename_dst, &statbuf) == -1 || statbuf.st_size == 0)
+			g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+			             _ ("The %s command produced no output"), compressor_cmds[type]);
+		else
+			uri_dst = g_filename_to_uri (filename_dst, NULL, error);
 	}
 
-	close (fd);
-
-	if (err) {
-		g_propagate_error (error, err);
-	} else {
-		uri_dst = g_filename_to_uri (filename_dst, NULL, error);
-	}
+	if (!uri_dst)
+		g_unlink (filename_dst);
 
 	return uri_dst;
 }

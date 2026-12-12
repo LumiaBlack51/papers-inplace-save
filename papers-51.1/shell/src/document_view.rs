@@ -176,7 +176,7 @@ mod imp {
         // Signal handlers
         pub(super) modified_handler_id: RefCell<Option<SignalHandlerId>>,
 
-        // Loaders
+        // The user's file. The backend may have loaded a temporary copy.
         pub(super) file: RefCell<Option<gio::File>>,
 
         // Print queue
@@ -970,11 +970,13 @@ impl PpsDocumentView {
     pub fn open_document(
         &self,
         document: &Document,
+        file: &gio::File,
         metadata: Option<&papers_view::Metadata>,
         dest: Option<&LinkDest>,
         mode: WindowRunMode,
     ) {
-        self.imp().open_document(document, metadata, dest, mode);
+        self.imp()
+            .open_document(document, file, metadata, dest, mode);
     }
 
     pub fn reload_document(&self, document: Option<&Document>) {

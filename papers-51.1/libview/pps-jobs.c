@@ -1106,78 +1106,68 @@ pps_job_save_run (PpsJob *job)
 {
 	PpsJobSave *job_save = PPS_JOB_SAVE (job);
 	PpsJobSavePrivate *priv = JOB_SAVE_GET_PRIVATE (job_save);
+	PpsDocument *document = pps_job_get_document (job);
 	gint fd;
 	g_autofree gchar *tmp_filename = NULL;
 	g_autofree gchar *tmp_uri = NULL;
+	g_autofree gchar *compressed_uri = NULL;
 	g_autoptr (GError) error = NULL;
+	GStatBuf statbuf;
+	gboolean saved = FALSE;
 
 	g_debug ("running save job: uri: %s, document_uri: %s",
 	         priv->uri, priv->document_uri);
 
 	fd = pps_mkstemp ("saveacopy.XXXXXX", &tmp_filename, &error);
-	if (fd == -1) {
-		pps_job_failed_from_error (job, error);
-		return;
-	}
+	if (fd == -1)
+		goto out;
 	close (fd);
 
-	/* Save document to temp filename */
 	tmp_uri = g_filename_to_uri (tmp_filename, NULL, &error);
-	if (tmp_uri != NULL) {
-		pps_document_save (pps_job_get_document (job), tmp_uri, &error);
+	if (!tmp_uri || !pps_document_save (document, tmp_uri, &error) || error)
+		goto out;
+
+	if (g_stat (tmp_filename, &statbuf) == -1 || statbuf.st_size == 0) {
+		g_set_error_literal (&error, G_IO_ERROR, G_IO_ERROR_FAILED,
+		                     _ ("The document backend produced no output"));
+		goto out;
 	}
 
-	if (error) {
+	/* Preserve the compression detected at load time even if the URI
+	 * has no recognizable suffix (for example, a downloaded copy). */
+	if (g_object_get_data (G_OBJECT (document), "uri-uncompressed")) {
+		PpsCompressionType type = GPOINTER_TO_INT (
+		    g_object_get_data (G_OBJECT (document), "pps-compression-type"));
+		compressed_uri = pps_file_compress (tmp_uri, type, &error);
+		if (!compressed_uri || error) {
+			if (!error)
+				g_set_error_literal (&error, G_IO_ERROR, G_IO_ERROR_FAILED,
+				                     _ ("Failed to compress the document"));
+			goto out;
+		}
+	}
+
+	saved = pps_xfer_uri_simple (compressed_uri ? compressed_uri : tmp_uri, priv->uri, &error);
+
+out:
+	if (tmp_filename)
 		g_unlink (tmp_filename);
+	if (compressed_uri)
+		pps_tmp_uri_unlink (compressed_uri);
+
+	if (!saved || error) {
+		if (!error)
+			g_set_error_literal (&error, G_IO_ERROR, G_IO_ERROR_FAILED,
+			                     _ ("Failed to save the document"));
 		pps_job_failed_from_error (job, error);
 		return;
 	}
 
-	/* If original document was compressed,
-	 * compress it again before saving
-	 */
-	if (g_object_get_data (G_OBJECT (pps_job_get_document (job)), "uri-uncompressed")) {
-		PpsCompressionType ctype = PPS_COMPRESSION_NONE;
-		const gchar *ext;
-		gchar *uri_comp;
-
-		ext = g_strrstr (priv->document_uri, ".gz");
-		if (ext && g_ascii_strcasecmp (ext, ".gz") == 0)
-			ctype = PPS_COMPRESSION_GZIP;
-
-		ext = g_strrstr (priv->document_uri, ".bz2");
-		if (ext && g_ascii_strcasecmp (ext, ".bz2") == 0)
-			ctype = PPS_COMPRESSION_BZIP2;
-
-		uri_comp = pps_file_compress (tmp_uri, ctype, &error);
-		g_unlink (tmp_filename);
-
-		g_free (tmp_uri);
-		tmp_uri = uri_comp;
-	}
-
-	if (error) {
-		pps_job_failed_from_error (job, error);
-		return;
-	}
-
-	if (!tmp_uri)
-		return;
-
-	pps_xfer_uri_simple (tmp_uri, priv->uri, &error);
-	pps_tmp_uri_unlink (tmp_uri);
-
-	/* Copy the metadata from the original file */
-	if (!error) {
-		/* Ignore errors here. Failure to copy metadata is not a hard error */
+	/* Only a separate copy needs the original's metadata. Avoid a second
+	 * round trip to a remote destination for an in-place save. */
+	if (g_strcmp0 (priv->document_uri, priv->uri) != 0)
 		pps_file_copy_metadata (priv->document_uri, priv->uri, NULL);
-	}
-
-	if (error) {
-		pps_job_failed_from_error (job, error);
-	} else {
-		pps_job_succeeded (job);
-	}
+	pps_job_succeeded (job);
 }
 
 static void
