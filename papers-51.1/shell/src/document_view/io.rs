@@ -52,6 +52,7 @@ impl imp::PpsDocumentView {
     pub(super) fn open_document(
         &self,
         document: &Document,
+        file: &gio::File,
         metadata: Option<&papers_view::Metadata>,
         dest: Option<&LinkDest>,
         mode: WindowRunMode,
@@ -62,9 +63,7 @@ impl imp::PpsDocumentView {
 
         self.metadata.replace(metadata.cloned());
 
-        let file = document.uri().map(|uri| gio::File::for_uri(&uri));
-
-        self.file.replace(file);
+        self.file.replace(Some(file.clone()));
 
         self.setup_model_from_metadata();
         self.set_document(Some(document));
@@ -997,5 +996,14 @@ impl imp::PpsDocumentView {
         if mode != WindowRunMode::Presentation {
             self.view.grab_focus();
         }
+    }
+}
+
+#[cfg(test)]
+impl PpsDocumentView {
+    // Exercise the same job as accepting a Save As destination without
+    // interacting with the desktop file picker.
+    pub(crate) fn save_copy_to(&self, file: &gio::File) {
+        self.imp().start_save_job(file, true);
     }
 }

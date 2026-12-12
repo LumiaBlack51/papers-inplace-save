@@ -9,7 +9,7 @@ trap 'rm -rf -- "$stage"' EXIT
 install -d "$stage/DEBIAN" "$stage/usr/bin" "$stage/usr/share/papers-inplace-save" "$stage/usr/share/applications" "$stage/usr/share/doc/papers-inplace-save"
 cat > "$stage/DEBIAN/control" <<CONTROL
 Package: papers-inplace-save
-Version: 51.1+fix20261127-1
+Version: 51.1+fix20261213-1
 Architecture: amd64
 Maintainer: LumiaBlack51 <LumiaBlack51@users.noreply.github.com>
 Depends: flatpak (>= 1.14)
@@ -32,4 +32,4 @@ install -m 0644 "$root/doc/save-refresh-20261007.md" "$stage/usr/share/doc/paper
 install -m 0644 "$root/doc/popup-state-20261029.md" "$stage/usr/share/doc/papers-inplace-save/"
 chmod 0755 "$stage"
 mkdir -p "$root/dist"
-dpkg-deb --build --root-owner-group "$stage" "$root/dist/papers-inplace-save_51.1+fix20261127-1_amd64.deb"
+dpkg-deb --build --root-owner-group "$stage" "$root/dist/papers-inplace-save_51.1+fix20261213-1_amd64.deb"

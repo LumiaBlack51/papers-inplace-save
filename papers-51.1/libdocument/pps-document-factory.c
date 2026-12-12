@@ -296,11 +296,14 @@ pps_document_factory_get_document (const char *uri,
 			g_propagate_error (error, err);
 			return NULL;
 		}
-		if (uri_unc)
+		if (uri_unc) {
 			g_object_set_data_full (G_OBJECT (document),
 			                        "uri-uncompressed",
 			                        uri_unc,
 			                        (GDestroyNotify) free_uncompressed_uri);
+			g_object_set_data (G_OBJECT (document), "pps-compression-type",
+			                   GINT_TO_POINTER (compression));
+		}
 
 		return g_steal_pointer (&document);
 	}

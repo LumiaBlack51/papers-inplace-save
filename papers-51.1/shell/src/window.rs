@@ -70,9 +70,6 @@ mod imp {
         pub(super) local_path: RefCell<Option<PathBuf>>,
         pub(super) file: RefCell<Option<gio::File>>,
 
-        // Reload
-        pub(super) uri_mtime: Cell<i64>,
-
         // Job
         pub(super) load_job: RefCell<Option<papers_view::JobLoad>>,
         pub(super) load_job_handler: RefCell<Option<glib::SignalHandlerId>>,
@@ -220,10 +217,20 @@ mod imp {
             let win = super::PpsWindow::new();
             let imp = win.imp();
             let document = self.document_view.model().document().unwrap();
+            let file = self.file.borrow().clone().unwrap();
 
+            // Both views save to the original and must suppress notifications
+            // from either view's writes. Only the loader owns the cache path.
+            imp.file.replace(Some(file.clone()));
+            imp.monitor.replace(self.monitor.borrow().clone());
             imp.document_view.set_filenames(display_name, edit_name);
-            imp.document_view
-                .open_document(&document, metadata, dest, WindowRunMode::Normal);
+            imp.document_view.open_document(
+                &document,
+                &file,
+                metadata,
+                dest,
+                WindowRunMode::Normal,
+            );
             imp.set_mode(WindowRunMode::Normal);
 
             win.set_default_size(self.obj().width(), self.obj().height());
@@ -468,7 +475,6 @@ mod imp {
             );
 
             self.clear_local_uri();
-            self.uri_mtime.set(0);
         }
 
         async fn remote_file_copy_ready(
@@ -482,22 +488,6 @@ mod imp {
                     .as_ref()
                     .unwrap()
                     .scheduler_push_job(JobPriority::PriorityNone);
-
-                if let Ok(info) = source
-                    .query_info_future(
-                        gio::FILE_ATTRIBUTE_TIME_MODIFIED,
-                        gio::FileQueryInfoFlags::NONE,
-                        glib::Priority::DEFAULT,
-                    )
-                    .await
-                {
-                    let mtime = info
-                        .modification_date_time()
-                        .map(|datetime| datetime.to_unix())
-                        .unwrap_or_default();
-
-                    self.uri_mtime.set(mtime);
-                }
 
                 return;
             };
@@ -529,17 +519,15 @@ mod imp {
                     // it helps to resolve some mime types, say cbz.
                     let base_name = self.edit_name.borrow().clone();
                     let template = format!("document.XXXXXX-{base_name}");
-                    match papers_document::mkstemp(&template) {
-                        Ok((_, temp_file)) => {
-                            let file = gio::File::for_path(&temp_file);
-
+                    match papers_document::mkstemp_file(&template) {
+                        Ok(file) => {
                             self.load_job
                                 .borrow()
                                 .as_ref()
                                 .unwrap()
                                 .set_uri(&file.uri());
 
-                            self.local_path.replace(Some(temp_file));
+                            self.local_path.replace(file.path());
                         }
                         Err(e) => {
                             self.error_message(Some(&e), &gettext("Failed to Load Remote File."));
@@ -673,6 +661,10 @@ mod imp {
             };
 
             let uri = file.uri();
+            let Some(monitor) = self.monitor.borrow().clone() else {
+                return;
+            };
+            let generation = monitor.generation();
 
             let job = JobLoad::new();
             job.set_uri(&uri);
@@ -681,7 +673,8 @@ mod imp {
                 #[weak(rename_to = obj)]
                 self,
                 move |job| {
-                    if job.is_succeeded().is_err() {
+                    // A second view can start a save while this load is running.
+                    if !obj.reload_is_current(&monitor, generation) || job.is_succeeded().is_err() {
                         obj.clear_reload_job();
                         obj.dest.take();
                         return;
@@ -700,49 +693,35 @@ mod imp {
             self.reload_job_handler.replace(Some(id));
         }
 
-        async fn copy_and_reload_local(&self, remote: &gio::File) {
+        async fn reload_remote(&self) {
+            let Some(remote) = self.file.borrow().clone() else {
+                return;
+            };
+            let Some(monitor) = self.monitor.borrow().clone() else {
+                return;
+            };
+            let generation = monitor.generation();
             let target = gio::File::for_path(self.local_path.borrow().as_ref().unwrap());
 
+            // In-place saves update the original, not the download. A stale
+            // cache is unsafe even if the server's mtime has not advanced.
             let (result, _) = remote.copy_future(
                 &target,
                 gio::FileCopyFlags::OVERWRITE,
                 glib::Priority::DEFAULT,
             );
 
-            if let Err(e) = result.await {
+            let result = result.await;
+            if !self.reload_is_current(&monitor, generation) {
+                return;
+            }
+            if let Err(e) = result {
                 if !e.matches(gio::IOErrorEnum::Cancelled) {
                     self.error_message(Some(&e), &gettext("Failed to Reload Document."));
                 }
             } else {
                 self.reload_local();
             }
-        }
-
-        async fn reload_remote(&self) {
-            let Some(remote) = self.file.borrow().clone() else {
-                return;
-            };
-
-            // Reload the remote uri only if it has changed
-            if let Ok(info) = remote
-                .query_info_future(
-                    gio::FILE_ATTRIBUTE_TIME_MODIFIED,
-                    gio::FileQueryInfoFlags::NONE,
-                    glib::Priority::DEFAULT,
-                )
-                .await
-                && let Some(time) = info.modification_date_time()
-            {
-                let mtime = time.to_unix();
-
-                if self.uri_mtime.get() != mtime {
-                    // Remote file has changed
-                    self.uri_mtime.set(mtime);
-                    self.copy_and_reload_local(&remote).await;
-                }
-            }
-
-            self.reload_local();
         }
 
         async fn reload_document(&self) {
@@ -756,9 +735,17 @@ mod imp {
             }
         }
 
-        fn file_changed(&self) {
-            let monitor = self.monitor.borrow().clone();
-            let generation = monitor.as_ref().map(PpsFileMonitor::generation);
+        fn reload_is_current(&self, monitor: &PpsFileMonitor, generation: u64) -> bool {
+            self.monitor.borrow().as_ref() == Some(monitor)
+                && !monitor.is_suspended()
+                && monitor.generation() == generation
+        }
+
+        fn file_changed(&self, monitor: PpsFileMonitor) {
+            let generation = monitor.generation();
+            if !self.reload_is_current(&monitor, generation) {
+                return;
+            }
             if !self.check_document_modified_reload() {
                 glib::spawn_future_local(glib::clone!(
                     #[weak(rename_to = obj)]
@@ -766,11 +753,7 @@ mod imp {
                     async move {
                         // A save or a new document may have superseded this
                         // notification before the queued future starts.
-                        if *obj.monitor.borrow() != monitor
-                            || monitor.as_ref().is_some_and(|monitor| {
-                                monitor.is_suspended() || Some(monitor.generation()) != generation
-                            })
-                        {
+                        if !obj.reload_is_current(&monitor, generation) {
                             return;
                         }
                         obj.reload_document().await;
@@ -824,7 +807,22 @@ mod imp {
             dest: Option<&papers_document::LinkDest>,
             mode: Option<WindowRunMode>,
         ) {
+            // Try to use FUSE-backed files if possible to avoid downloading.
+            let local_uri = file
+                .path()
+                .and_then(|p| glib::filename_to_uri(p, None).ok());
+            self.open_with_local_uri(file.as_ref(), local_uri, dest, mode);
+        }
+
+        pub(super) fn open_with_local_uri(
+            &self,
+            file: &gio::File,
+            local_uri: Option<glib::GString>,
+            dest: Option<&papers_document::LinkDest>,
+            mode: Option<WindowRunMode>,
+        ) {
             self.clear_load_job();
+            self.clear_reload_job();
             self.clear_local_uri();
 
             self.dest.replace(dest.cloned());
@@ -837,27 +835,20 @@ mod imp {
                 closure_local!(
                     #[weak_allow_none(rename_to = obj)]
                     self,
-                    move |_: glib::Object| {
+                    move |monitor: PpsFileMonitor| {
                         if let Some(obj) = obj {
-                            obj.file_changed();
+                            obj.file_changed(monitor);
                         }
                     }
                 ),
             );
             self.monitor.replace(Some(monitor));
 
-            // Try to use FUSE-backed files if possible to avoid downloading
-            let path = file
-                .path()
-                .and_then(|p| glib::filename_to_uri(p, None).ok());
             let file_uri = file.uri();
-            let uri = path
-                .as_ref()
-                .map(|gs| gs.as_str())
-                .unwrap_or(file_uri.as_str());
+            let uri = local_uri.as_ref().unwrap_or(&file_uri);
 
-            self.set_filenames(file.as_ref());
-            self.init_metadata_with_default_values(file.as_ref());
+            self.set_filenames(file);
+            self.init_metadata_with_default_values(file);
 
             self.setup_window_size();
 
@@ -893,6 +884,7 @@ mod imp {
 
                             obj.document_view.open_document(
                                 &document,
+                                obj.file.borrow().as_ref().unwrap(),
                                 obj.metadata.borrow().clone().as_ref(),
                                 dest.as_ref(),
                                 pending_mode,
@@ -987,7 +979,7 @@ mod imp {
             self.load_job.replace(Some(load_job.clone()));
             self.load_job_handler.replace(Some(id));
 
-            self.file.replace(Some(file.clone().into()));
+            self.file.replace(Some(file.clone()));
 
             let file = file.clone();
 
@@ -1024,8 +1016,8 @@ mod imp {
 
                     // If the file doesn't have a normal local path or if it's remote file,
                     // then copy it locally before opening to avoid permission or access problems.
-                    if path.is_none() || is_gvfs {
-                        obj.load_remote_file(file.as_ref()).await;
+                    if local_uri.is_none() || is_gvfs {
+                        obj.load_remote_file(&file).await;
                     } else {
                         // File appears to be local, but verify it's actually seekable.
                         // Some FUSE-backed GVFS filesystems may provide paths but still have seekability issues
@@ -1035,7 +1027,7 @@ mod imp {
                             Ok(stream) => {
                                 // Check If the stream doesn’t support seeking at all, then treat it as remote.
                                 if !stream.can_seek() {
-                                    return obj.load_remote_file(file.as_ref()).await;
+                                    return obj.load_remote_file(&file).await;
                                 }
 
                                 // Verify that G_SEEK_END works because
@@ -1045,7 +1037,7 @@ mod imp {
                                     .seek(0, glib::SeekType::End, gio::Cancellable::NONE)
                                     .is_err()
                                 {
-                                    return obj.load_remote_file(file.as_ref()).await;
+                                    return obj.load_remote_file(&file).await;
                                 }
 
                                 // If stream is properly seekable, load directly
@@ -1055,7 +1047,7 @@ mod imp {
                             }
                             Err(_) => {
                                 // If it failed to open stream, try copying to local
-                                obj.load_remote_file(file.as_ref()).await;
+                                obj.load_remote_file(&file).await;
                             }
                         }
                     }
@@ -1351,6 +1343,7 @@ mod tests {
     use std::rc::Rc;
     use std::time::{Duration, Instant};
 
+    #[track_caller]
     fn pump_until(mut condition: impl FnMut() -> bool) {
         let context = glib::MainContext::default();
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -1541,6 +1534,149 @@ mod tests {
         ));
     }
 
+    fn downloaded_document_saves_to_original(app: &PpsApplication) {
+        // An optional shared scratch directory lets the same test exercise
+        // a real GVfs localtest:/// mount without any network credentials.
+        let shared = std::env::var_os("PAPERS_TEST_GVFS_DIR").map(PathBuf::from);
+        let dir = shared
+            .clone()
+            .unwrap_or_else(std::env::temp_dir)
+            .join(format!("papers-download-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("original.pdf");
+        std::fs::write(&path, make_pdf()).unwrap();
+        let original = gio::File::for_path(&path);
+        let window = PpsWindow::new();
+        if shared.is_some() {
+            let remote = gio::File::for_uri(&original.uri().replacen("file:", "localtest:", 1));
+            assert!(remote.path().is_none());
+            window.open(&remote, None, None);
+        } else {
+            // Force the download path for an otherwise ordinary disposable PDF.
+            window
+                .imp()
+                .open_with_local_uri(&original, None, None, None);
+        }
+        window.present();
+        pump_until(|| window.document().is_some());
+        let cache = window.imp().local_path.borrow().clone().unwrap();
+        let document = window.document().unwrap();
+        let view = window.imp().document_view.clone();
+        let monitor = window.imp().monitor.borrow().clone().unwrap();
+        let save = document_shortcut(view.upcast_ref(), "<Ctrl>S", "doc.save");
+        assert_eq!(window.uri(), view.uri());
+        assert_eq!(document.uri(), Some(gio::File::for_path(&cache).uri()));
+        assert_ne!(window.uri().as_deref(), document.uri().as_deref());
+
+        let annotation = papers_document::AnnotationText::new(&document.page(4).unwrap());
+        annotation.set_label("Test author");
+        annotation.set_contents("downloaded");
+        document
+            .dynamic_cast_ref::<DocumentAnnotations>()
+            .unwrap()
+            .add_annotation(&annotation);
+        activate_shortcut(&save, &view);
+        assert!(monitor.is_suspended());
+        pump_until(|| !monitor.is_suspended());
+        assert!(view.modified_description().is_none());
+        let saved = Document::factory_get_document(&original.uri()).unwrap();
+        saved.load(&original.uri()).unwrap();
+        assert_eq!(
+            saved
+                .dynamic_cast_ref::<DocumentAnnotations>()
+                .unwrap()
+                .annotations(&saved.page(4).unwrap())
+                .len(),
+            1
+        );
+
+        // A second window shares the document and the original's monitor.
+        window.open_copy(None, None, "original.pdf", "original.pdf");
+        let other = app
+            .windows()
+            .into_iter()
+            .filter_map(|w| w.downcast::<PpsWindow>().ok())
+            .find(|w| w != &window && w.document().as_ref() == Some(&document))
+            .unwrap();
+        assert_eq!(window.uri(), other.uri());
+        let (forms, field) = text_field(&document);
+        forms.form_field_text_set_text(&field, "OtherWindow");
+        activate_shortcut(&save, &other.imp().document_view.get());
+        assert!(monitor.is_suspended());
+        pump_until(|| !monitor.is_suspended());
+        assert_saved_text(&original, "OtherWindow");
+        other.close();
+        assert!(cache.is_file());
+
+        // A failed transfer must leave the live edits available for Retry.
+        let backup = dir.join("backup.pdf");
+        forms.form_field_text_set_text(&field, "RetryDownload");
+        std::fs::rename(&path, &backup).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        activate_shortcut(&save, &view);
+        assert!(monitor.is_suspended());
+        window.close();
+        pump_until(|| !monitor.is_suspended() && window.visible_dialog().is_some());
+        assert!(window.is_visible() && !monitor.is_suspended());
+        assert!(view.modified_description().is_some());
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&backup, &path).unwrap();
+        window
+            .visible_dialog()
+            .and_downcast::<adw::AlertDialog>()
+            .unwrap()
+            .default_widget()
+            .and_downcast::<gtk::Button>()
+            .unwrap()
+            .emit_clicked();
+        pump_until(|| !monitor.is_suspended() && window.visible_dialog().is_none());
+        assert_saved_text(&original, "RetryDownload");
+        assert!(view.modified_description().is_none());
+
+        // A reload must fetch the updated original, not reopen the stale cache.
+        monitor.emit_by_name::<()>("changed", &[]);
+        pump_until(|| window.document().as_ref() != Some(&document));
+        let reloaded = window.document().unwrap();
+        let (forms, field) = text_field(&reloaded);
+        assert_eq!(
+            forms.form_field_text_get_text(&field).as_deref(),
+            Some("RetryDownload")
+        );
+        // Cancelling a second failed write must keep the close prompt and
+        // allow the user to recover to an independent destination.
+        forms.form_field_text_set_text(&field, "SeparateCopy");
+        std::fs::rename(&path, &backup).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        activate_shortcut(&save, &view);
+        assert!(monitor.is_suspended());
+        window.close();
+        pump_until(|| !monitor.is_suspended() && window.visible_dialog().is_some());
+        window.visible_dialog().unwrap().close();
+        pump_until(|| window.visible_dialog().is_none());
+        assert!(view.modified_description().is_some());
+        window.close();
+        pump_until(|| window.visible_dialog().is_some());
+        assert!(window.is_visible());
+        window.visible_dialog().unwrap().close();
+        pump_until(|| window.visible_dialog().is_none());
+        let copy = gio::File::for_path(dir.join("copy.pdf"));
+        view.save_copy_to(&copy);
+        pump_until(|| view.modified_description().is_none());
+        assert_saved_text(&copy, "SeparateCopy");
+        window.close();
+        pump_until(|| !window.is_visible());
+        drop(window);
+        pump_until(|| !cache.exists());
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&backup, &path).unwrap();
+        assert_saved_text(&original, "RetryDownload");
+        assert_saved_text(&copy, "SeparateCopy");
+        papers_view::Job::scheduler_wait();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(copy.path().unwrap()).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
     #[test]
     fn in_place_save_keeps_document_page_and_scroll_and_external_reload_still_works() {
         gtk::init().unwrap();
@@ -1591,6 +1727,7 @@ mod tests {
                 .unwrap()
                 .emit_by_name::<()>("changed", &[]);
             let annotation = papers_document::AnnotationText::new(&document.page(4).unwrap());
+            annotation.set_label("Test author");
             annotation.set_contents(&format!("save cycle {cycle}"));
             document
                 .dynamic_cast_ref::<DocumentAnnotations>()
@@ -1687,6 +1824,49 @@ mod tests {
         );
         pump_until(|| !window.is_visible());
         assert_saved_text(&file, "Second");
+        papers_view::Job::scheduler_wait();
+        std::fs::remove_file(path).unwrap();
+
+        downloaded_document_saves_to_original(&app);
+        if glib::find_program_in_path("xz").is_some() {
+            compressed_document_finishes_queued_saves_before_close();
+        }
+    }
+
+    fn compressed_document_finishes_queued_saves_before_close() {
+        let path = std::env::temp_dir().join(format!("papers-xz-{}.pdf", std::process::id()));
+        std::fs::write(&path, make_pdf()).unwrap();
+        assert!(
+            std::process::Command::new("xz")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let path = path.with_extension("pdf.xz");
+        let file = gio::File::for_path(&path);
+        let window = PpsWindow::new();
+        window.open(&file, None, None);
+        window.present();
+        pump_until(|| window.document().is_some());
+        let document = window.document().unwrap();
+        let view = window.imp().document_view.clone();
+        let save = document_shortcut(view.upcast_ref(), "<Ctrl>S", "doc.save");
+        let (forms, field) = text_field(&document);
+        let monitor = window.imp().monitor.borrow().clone().unwrap();
+        let generation = monitor.generation();
+        forms.form_field_text_set_text(&field, "Queued");
+        // Submit both saves before the first finished callback can run. Each
+        // actual write suspends the monitor and advances its generation.
+        activate_shortcut(&save, &view);
+        activate_shortcut(&save, &view);
+        assert!(monitor.is_suspended());
+        window.close();
+        assert!(window.is_visible());
+        pump_until(|| !window.is_visible());
+        assert!(!monitor.is_suspended());
+        assert_eq!(monitor.generation(), generation + 2);
+        assert_saved_text(&file, "Queued");
         papers_view::Job::scheduler_wait();
         std::fs::remove_file(path).unwrap();
     }

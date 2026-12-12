@@ -218,15 +218,16 @@ impl imp::PpsDocumentView {
             // Not a valid uri, assume https if it starts with www
             format!("https://{uri}")
         } else {
-            let relative_path = glib::Uri::unescape_string(&uri, None).unwrap();
-
-            let path = self
-                .file()
-                .and_then(|f| f.path())
-                .unwrap()
-                .with_file_name(relative_path);
-
-            glib::filename_to_uri(path, None).unwrap().to_string()
+            let Some(parent) = self.file().and_then(|f| f.parent()) else {
+                return;
+            };
+            let Some(relative_path) = glib::Uri::unescape_string(&uri, None) else {
+                return;
+            };
+            parent
+                .resolve_relative_path(relative_path)
+                .uri()
+                .to_string()
         };
 
         debug!("Launch external uri: {uri}");
@@ -254,7 +255,9 @@ impl imp::PpsDocumentView {
         } else if PathBuf::from(&filename).is_absolute() {
             glib::filename_to_uri(&filename, None).unwrap().to_string()
         } else {
-            let file = self.file().and_then(|f| f.parent()).unwrap();
+            let Some(file) = self.file().and_then(|f| f.parent()) else {
+                return;
+            };
             let target = file.resolve_relative_path(&filename);
             target.uri().to_string()
         };
