@@ -8,7 +8,7 @@ mkdir -p "$work" "$root/dist"
 nice -n 10 "$builder" --user --disable-rofiles-fuse --keep-build-dirs \
     --jobs=4 --state-dir="$work/state" --repo="$work/repo" \
     --default-branch=inplace-save --force-clean \
-    --subject='Papers 51.1: Wait for the final write before closing' \
+    --subject='Papers 51.1: Save downloaded and compressed documents reliably' \
     "$work/staging" "$root/packaging/org.gnome.Papers.json"
 
 flatpak build-bundle "$work/repo" "$root/dist/papers-fixed.flatpak" \
