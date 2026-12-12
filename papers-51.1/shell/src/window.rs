@@ -1343,6 +1343,7 @@ mod tests {
     use std::rc::Rc;
     use std::time::{Duration, Instant};
 
+    #[track_caller]
     fn pump_until(mut condition: impl FnMut() -> bool) {
         let context = glib::MainContext::default();
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -1612,9 +1613,10 @@ mod tests {
         forms.form_field_text_set_text(&field, "RetryDownload");
         std::fs::rename(&path, &backup).unwrap();
         std::fs::create_dir(&path).unwrap();
-        save_until_serialized(&save, &view, &document);
+        activate_shortcut(&save, &view);
+        assert!(monitor.is_suspended());
         window.close();
-        pump_until(|| window.visible_dialog().is_some());
+        pump_until(|| !monitor.is_suspended() && window.visible_dialog().is_some());
         assert!(window.is_visible() && !monitor.is_suspended());
         assert!(view.modified_description().is_some());
         std::fs::remove_dir(&path).unwrap();
@@ -1645,9 +1647,10 @@ mod tests {
         forms.form_field_text_set_text(&field, "SeparateCopy");
         std::fs::rename(&path, &backup).unwrap();
         std::fs::create_dir(&path).unwrap();
-        save_until_serialized(&save, &view, &reloaded);
+        activate_shortcut(&save, &view);
+        assert!(monitor.is_suspended());
         window.close();
-        pump_until(|| window.visible_dialog().is_some());
+        pump_until(|| !monitor.is_suspended() && window.visible_dialog().is_some());
         window.visible_dialog().unwrap().close();
         pump_until(|| window.visible_dialog().is_none());
         assert!(view.modified_description().is_some());
@@ -1658,6 +1661,8 @@ mod tests {
         pump_until(|| window.visible_dialog().is_none());
         let copy = gio::File::for_path(dir.join("copy.pdf"));
         view.save_copy_to(&copy);
+        pump_until(|| view.modified_description().is_none());
+        assert_saved_text(&copy, "SeparateCopy");
         window.close();
         pump_until(|| !window.is_visible());
         drop(window);
@@ -1848,13 +1853,19 @@ mod tests {
         let view = window.imp().document_view.clone();
         let save = document_shortcut(view.upcast_ref(), "<Ctrl>S", "doc.save");
         let (forms, field) = text_field(&document);
-        forms.form_field_text_set_text(&field, "First");
-        save_until_serialized(&save, &view, &document);
+        let monitor = window.imp().monitor.borrow().clone().unwrap();
+        let generation = monitor.generation();
         forms.form_field_text_set_text(&field, "Queued");
+        // Submit both saves before the first finished callback can run. Each
+        // actual write suspends the monitor and advances its generation.
         activate_shortcut(&save, &view);
+        activate_shortcut(&save, &view);
+        assert!(monitor.is_suspended());
         window.close();
         assert!(window.is_visible());
         pump_until(|| !window.is_visible());
+        assert!(!monitor.is_suspended());
+        assert_eq!(monitor.generation(), generation + 2);
         assert_saved_text(&file, "Queued");
         papers_view::Job::scheduler_wait();
         std::fs::remove_file(path).unwrap();
