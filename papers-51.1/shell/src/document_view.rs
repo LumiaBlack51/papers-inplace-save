@@ -965,9 +965,9 @@ impl PpsDocumentView {
 
     pub(crate) fn prepare_reload(&self) -> Option<Document> {
         let imp = self.imp();
-        // Save As can clear the backend's modified flag before the transfer
-        // succeeds, without suspending the original file's monitor.
-        if imp.save_job.borrow().is_some() {
+        // Save As can clear the modified flag before the transfer succeeds.
+        // Keep reload prompts out of the way of Retry and Save As too.
+        if imp.save_job.borrow().is_some() || imp.save_dialog_open.get() {
             return None;
         }
         imp.view.commit_form_edits();

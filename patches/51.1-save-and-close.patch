@@ -1267,7 +1267,7 @@ index 2f9ba38..ec63f4f 100644
  
      Adw.ShortcutsItem {
 diff --git a/shell/src/document_view.rs b/shell/src/document_view.rs
-index aad7da7..8d52cf4 100644
+index aad7da7..0fbc259 100644
 --- a/shell/src/document_view.rs
 +++ b/shell/src/document_view.rs
 @@ -166,6 +166,9 @@ mod imp {
@@ -1401,9 +1401,9 @@ index aad7da7..8d52cf4 100644
 +
 +    pub(crate) fn prepare_reload(&self) -> Option<Document> {
 +        let imp = self.imp();
-+        // Save As can clear the backend's modified flag before the transfer
-+        // succeeds, without suspending the original file's monitor.
-+        if imp.save_job.borrow().is_some() {
++        // Save As can clear the modified flag before the transfer succeeds.
++        // Keep reload prompts out of the way of Retry and Save As too.
++        if imp.save_job.borrow().is_some() || imp.save_dialog_open.get() {
 +            return None;
 +        }
 +        imp.view.commit_form_edits();
@@ -1463,7 +1463,7 @@ index 5048220..61997e5 100644
  
      fn cmd_save_image_as(&self) {
 diff --git a/shell/src/document_view/io.rs b/shell/src/document_view/io.rs
-index ebb486a..d9360dc 100644
+index ebb486a..5c3cd31 100644
 --- a/shell/src/document_view/io.rs
 +++ b/shell/src/document_view/io.rs
 @@ -35,18 +35,6 @@ impl imp::PpsDocumentView {
@@ -1530,7 +1530,7 @@ index ebb486a..d9360dc 100644
              }
          ));
  
-@@ -362,78 +357,168 @@ impl imp::PpsDocumentView {
+@@ -362,78 +357,170 @@ impl imp::PpsDocumentView {
          self.obj().native().and_downcast::<gtk::Window>().unwrap()
      }
  
@@ -1694,6 +1694,7 @@ index ebb486a..d9360dc 100644
 +                #[strong]
 +                document,
 +                move |_, response| {
++                    obj.save_dialog_open.set(false);
 +                    if obj.save_job.borrow().is_some() || obj.document().as_ref() != Some(&document)
 +                    {
 +                        return;
@@ -1706,6 +1707,7 @@ index ebb486a..d9360dc 100644
 +                }
 +            ),
 +        );
++        self.save_dialog_open.set(true);
 +        dialog.present(Some(self.obj().as_ref()));
 +    }
  
@@ -1758,7 +1760,7 @@ index ebb486a..d9360dc 100644
                  }
              }
          ));
-@@ -913,3 +998,12 @@ impl imp::PpsDocumentView {
+@@ -913,3 +1000,12 @@ impl imp::PpsDocumentView {
          }
      }
  }
@@ -2101,7 +2103,7 @@ index db1bc7b..059d729 100644
  cargo_clippy = find_program('cargo-clippy', required: false)
  if cargo_clippy.found()
 diff --git a/shell/src/window.rs b/shell/src/window.rs
-index aec51d4..d843a8e 100644
+index aec51d4..dfb0a10 100644
 --- a/shell/src/window.rs
 +++ b/shell/src/window.rs
 @@ -8,7 +8,7 @@ use glib::closure_local;
@@ -2632,7 +2634,7 @@ index aec51d4..d843a8e 100644
      pub fn open(
          &self,
          file: &gio::File,
-@@ -1339,3 +1349,667 @@ impl Default for PpsWindow {
+@@ -1339,3 +1349,672 @@ impl Default for PpsWindow {
          Self::new()
      }
  }
@@ -3048,10 +3050,15 @@ index aec51d4..d843a8e 100644
 +        assert!(view.modified_description().is_some());
 +        std::fs::remove_dir(&path).unwrap();
 +        std::fs::rename(&backup, &path).unwrap();
-+        window
++        // Restoring the original can notify the monitor while Retry is open.
++        // A destructive reload must not become the default action here.
++        monitor.emit_by_name::<()>("changed", &[]);
++        let dialog = window
 +            .visible_dialog()
 +            .and_downcast::<adw::AlertDialog>()
-+            .unwrap()
++            .unwrap();
++        assert_eq!(dialog.default_response().as_deref(), Some("retry"));
++        dialog
 +            .default_widget()
 +            .and_downcast::<gtk::Button>()
 +            .unwrap()

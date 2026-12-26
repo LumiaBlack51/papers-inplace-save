@@ -1761,10 +1761,15 @@ mod tests {
         assert!(view.modified_description().is_some());
         std::fs::remove_dir(&path).unwrap();
         std::fs::rename(&backup, &path).unwrap();
-        window
+        // Restoring the original can notify the monitor while Retry is open.
+        // A destructive reload must not become the default action here.
+        monitor.emit_by_name::<()>("changed", &[]);
+        let dialog = window
             .visible_dialog()
             .and_downcast::<adw::AlertDialog>()
-            .unwrap()
+            .unwrap();
+        assert_eq!(dialog.default_response().as_deref(), Some("retry"));
+        dialog
             .default_widget()
             .and_downcast::<gtk::Button>()
             .unwrap()
