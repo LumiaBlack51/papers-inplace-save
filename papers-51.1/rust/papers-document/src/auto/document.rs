@@ -186,6 +186,12 @@ pub trait DocumentExt: IsA<Document> + 'static {
         }
     }
 
+    #[doc(alias = "pps_document_get_edit_revision")]
+    #[doc(alias = "get_edit_revision")]
+    fn edit_revision(&self) -> u64 {
+        unsafe { ffi::pps_document_get_edit_revision(self.as_ref().to_glib_none().0) }
+    }
+
     #[doc(alias = "pps_document_get_info")]
     #[doc(alias = "get_info")]
     fn info(&self) -> Option<DocumentInfo> {

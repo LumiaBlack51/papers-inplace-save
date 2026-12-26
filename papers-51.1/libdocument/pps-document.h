@@ -98,6 +98,8 @@ gboolean pps_document_get_backend_info (PpsDocument *document,
 PPS_PUBLIC
 gboolean pps_document_get_modified (PpsDocument *document);
 PPS_PUBLIC
+guint64 pps_document_get_edit_revision (PpsDocument *document);
+PPS_PUBLIC
 void pps_document_set_modified (PpsDocument *document,
                                 gboolean modified);
 PPS_PUBLIC
