@@ -4,6 +4,8 @@ Downstream GNOME Papers 51.1 for Linux, using GNOME Platform 51. Ctrl+S saves to
 
 If Papers downloads a PDF to open it, Ctrl+S writes back to the original location. This also works from a second window. For compressed PDFs, Papers preserves the detected gzip, bzip2 or xz format when saving. Keep the matching extension when saving a copy.
 
+If another app changes the file, Papers asks before discarding text you are still typing in a form field. If you edit a form or add an annotation while Papers is reloading, it keeps the current document open and asks again. Choose **No** to keep your edits. Use **Save As** to preserve both versions.
+
 If you close a window while Papers is saving, it stays open until the active write and any queued Ctrl+S finish. A failed write leaves the document open with **Retry** and **Save As**. Once a write to a mounted sync folder completes, its sync client can upload independently.
 
 This build also carries forward readable text selection, stale annotation deletion safeguards, Chinese FreeText font fallback when one font covers the text, and persistence of manually closed note popups.

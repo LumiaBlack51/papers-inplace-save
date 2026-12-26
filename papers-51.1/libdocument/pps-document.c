@@ -32,6 +32,7 @@ struct _PpsDocumentPrivate {
 
 	gboolean cache_loaded;
 	gboolean modified;
+	guint64 edit_revision;
 
 	gboolean uniform;
 	gdouble uniform_width;
@@ -197,6 +198,22 @@ pps_document_get_modified (PpsDocument *document)
 }
 
 /**
+ * pps_document_get_edit_revision:
+ * @document: a #PpsDocument
+ *
+ * Returns: a counter that advances on each edit, even while modified.
+ * Saving does not reset it. Only compare revisions of the same document.
+ */
+guint64
+pps_document_get_edit_revision (PpsDocument *document)
+{
+	g_return_val_if_fail (PPS_IS_DOCUMENT (document), 0);
+	PpsDocumentPrivate *priv = GET_PRIVATE (document);
+
+	return priv->edit_revision;
+}
+
+/**
  * pps_document_set_modified:
  * @document: an #PpsDocument
  * @modified: a boolean value to set the document as modified or not.
@@ -209,6 +226,9 @@ pps_document_set_modified (PpsDocument *document,
 {
 	g_return_if_fail (PPS_IS_DOCUMENT (document));
 	PpsDocumentPrivate *priv = GET_PRIVATE (document);
+
+	if (modified)
+		priv->edit_revision++;
 
 	if (priv->modified != modified) {
 		priv->modified = modified;

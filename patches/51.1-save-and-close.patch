@@ -18,6 +18,64 @@ index e082476..e6e1423 100644
  
  		return g_steal_pointer (&document);
  	}
+diff --git a/libdocument/pps-document.c b/libdocument/pps-document.c
+index 827ad2e..e0731cd 100644
+--- a/libdocument/pps-document.c
++++ b/libdocument/pps-document.c
+@@ -32,6 +32,7 @@ struct _PpsDocumentPrivate {
+ 
+ 	gboolean cache_loaded;
+ 	gboolean modified;
++	guint64 edit_revision;
+ 
+ 	gboolean uniform;
+ 	gdouble uniform_width;
+@@ -196,6 +197,22 @@ pps_document_get_modified (PpsDocument *document)
+ 	return priv->modified;
+ }
+ 
++/**
++ * pps_document_get_edit_revision:
++ * @document: a #PpsDocument
++ *
++ * Returns: a counter that advances on each edit, even while modified.
++ * Saving does not reset it. Only compare revisions of the same document.
++ */
++guint64
++pps_document_get_edit_revision (PpsDocument *document)
++{
++	g_return_val_if_fail (PPS_IS_DOCUMENT (document), 0);
++	PpsDocumentPrivate *priv = GET_PRIVATE (document);
++
++	return priv->edit_revision;
++}
++
+ /**
+  * pps_document_set_modified:
+  * @document: an #PpsDocument
+@@ -210,6 +227,9 @@ pps_document_set_modified (PpsDocument *document,
+ 	g_return_if_fail (PPS_IS_DOCUMENT (document));
+ 	PpsDocumentPrivate *priv = GET_PRIVATE (document);
+ 
++	if (modified)
++		priv->edit_revision++;
++
+ 	if (priv->modified != modified) {
+ 		priv->modified = modified;
+ 		g_object_notify (G_OBJECT (document), "modified");
+diff --git a/libdocument/pps-document.h b/libdocument/pps-document.h
+index a996ada..1fd9ef3 100644
+--- a/libdocument/pps-document.h
++++ b/libdocument/pps-document.h
+@@ -98,6 +98,8 @@ gboolean pps_document_get_backend_info (PpsDocument *document,
+ PPS_PUBLIC
+ gboolean pps_document_get_modified (PpsDocument *document);
+ PPS_PUBLIC
++guint64 pps_document_get_edit_revision (PpsDocument *document);
++PPS_PUBLIC
+ void pps_document_set_modified (PpsDocument *document,
+                                 gboolean modified);
+ PPS_PUBLIC
 diff --git a/libdocument/pps-file-helpers.c b/libdocument/pps-file-helpers.c
 index 2a1cff2..e05de9a 100644
 --- a/libdocument/pps-file-helpers.c
@@ -807,10 +865,10 @@ index 0000000..cc299ab
 +}
 diff --git a/libview/tests/downstream/test-save-reload.c b/libview/tests/downstream/test-save-reload.c
 new file mode 100644
-index 0000000..b75da06
+index 0000000..9021578
 --- /dev/null
 +++ b/libview/tests/downstream/test-save-reload.c
-@@ -0,0 +1,152 @@
+@@ -0,0 +1,156 @@
 +#include <papers-view.h>
 +#include <papers-document.h>
 +#include <glib/gstdio.h>
@@ -904,8 +962,11 @@ index 0000000..b75da06
 +        PpsPoint p = { 40, 40 + cycle * 25 };
 +        GdkRGBA color = { 0, 0, 0, 1 };
 +        PpsAnnotation *a = g_object_ref (pps_annotations_context_add_annotation_sync (ctx, 0, PPS_ANNOTATION_TYPE_FREE_TEXT, &p, &p, &color, NULL));
++        guint64 added = pps_document_get_edit_revision (doc);
 +        g_autofree char *contents = g_strdup_printf ("save regression %d", cycle);
 +        pps_annotation_set_contents (a, contents);
++        guint64 edited = pps_document_get_edit_revision (doc);
++        g_assert_cmpuint (edited, >, added);
 +        if (type == PPS_COMPRESSION_LZMA && cycle == 2) {
 +            g_autoptr (GBytes) before = g_file_load_bytes (copy, NULL, NULL, &error);
 +            g_assert_no_error (error);
@@ -929,6 +990,7 @@ index 0000000..b75da06
 +            g_assert_true (g_bytes_equal (before, after));
 +        }
 +        save (doc, uri, TRUE);
++        g_assert_cmpuint (pps_document_get_edit_revision (doc), ==, edited);
 +        PpsDocument *next = open_doc (uri);
 +        loaded = FALSE;
 +        pps_document_model_set_document (model, next);
@@ -1109,6 +1171,35 @@ index f468a9a..7077f0f 100644
  
  summary({'Build type'                 : get_option('buildtype'),
           'Application ID'             : app_id,
+diff --git a/rust/papers-document/src/auto/document.rs b/rust/papers-document/src/auto/document.rs
+index 1478f44..ae96ff2 100644
+--- a/rust/papers-document/src/auto/document.rs
++++ b/rust/papers-document/src/auto/document.rs
+@@ -186,6 +186,12 @@ pub trait DocumentExt: IsA<Document> + 'static {
+         }
+     }
+ 
++    #[doc(alias = "pps_document_get_edit_revision")]
++    #[doc(alias = "get_edit_revision")]
++    fn edit_revision(&self) -> u64 {
++        unsafe { ffi::pps_document_get_edit_revision(self.as_ref().to_glib_none().0) }
++    }
++
+     #[doc(alias = "pps_document_get_info")]
+     #[doc(alias = "get_info")]
+     fn info(&self) -> Option<DocumentInfo> {
+diff --git a/rust/papers-document/sys/src/lib.rs b/rust/papers-document/sys/src/lib.rs
+index 05c0c65..d9a2a4f 100644
+--- a/rust/papers-document/sys/src/lib.rs
++++ b/rust/papers-document/sys/src/lib.rs
+@@ -2788,6 +2788,7 @@ unsafe extern "C" {
+         document: *mut PpsDocument,
+         info: *mut PpsDocumentBackendInfo,
+     ) -> gboolean;
++    pub fn pps_document_get_edit_revision(document: *mut PpsDocument) -> u64;
+     pub fn pps_document_get_info(document: *mut PpsDocument) -> *mut PpsDocumentInfo;
+     pub fn pps_document_get_max_label_len(document: *mut PpsDocument) -> c_int;
+     pub fn pps_document_get_max_page_size(
 diff --git a/rust/papers-view/src/auto/view.rs b/rust/papers-view/src/auto/view.rs
 index 566f5e6..9185138 100644
 --- a/rust/papers-view/src/auto/view.rs
@@ -1176,7 +1267,7 @@ index 2f9ba38..ec63f4f 100644
  
      Adw.ShortcutsItem {
 diff --git a/shell/src/document_view.rs b/shell/src/document_view.rs
-index aad7da7..eccfa5a 100644
+index aad7da7..0fbc259 100644
 --- a/shell/src/document_view.rs
 +++ b/shell/src/document_view.rs
 @@ -166,6 +166,9 @@ mod imp {
@@ -1300,7 +1391,7 @@ index aad7da7..eccfa5a 100644
              if self.check_document_modified() {
                  return glib::Propagation::Stop;
              }
-@@ -933,6 +959,10 @@ impl PpsDocumentView {
+@@ -933,6 +959,21 @@ impl PpsDocumentView {
          self.imp().close_handled()
      }
  
@@ -1308,10 +1399,21 @@ index aad7da7..eccfa5a 100644
 +        self.imp().modified_description()
 +    }
 +
++    pub(crate) fn prepare_reload(&self) -> Option<Document> {
++        let imp = self.imp();
++        // Save As can clear the modified flag before the transfer succeeds.
++        // Keep reload prompts out of the way of Retry and Save As too.
++        if imp.save_job.borrow().is_some() || imp.save_dialog_open.get() {
++            return None;
++        }
++        imp.view.commit_form_edits();
++        imp.document()
++    }
++
      pub fn set_filenames(&self, display_name: &str, edit_name: &str) {
          self.imp().set_filenames(display_name, edit_name);
      }
-@@ -940,11 +970,13 @@ impl PpsDocumentView {
+@@ -940,11 +981,13 @@ impl PpsDocumentView {
      pub fn open_document(
          &self,
          document: &Document,
@@ -1361,7 +1463,7 @@ index 5048220..61997e5 100644
  
      fn cmd_save_image_as(&self) {
 diff --git a/shell/src/document_view/io.rs b/shell/src/document_view/io.rs
-index ebb486a..d9360dc 100644
+index ebb486a..5c3cd31 100644
 --- a/shell/src/document_view/io.rs
 +++ b/shell/src/document_view/io.rs
 @@ -35,18 +35,6 @@ impl imp::PpsDocumentView {
@@ -1428,7 +1530,7 @@ index ebb486a..d9360dc 100644
              }
          ));
  
-@@ -362,78 +357,168 @@ impl imp::PpsDocumentView {
+@@ -362,78 +357,170 @@ impl imp::PpsDocumentView {
          self.obj().native().and_downcast::<gtk::Window>().unwrap()
      }
  
@@ -1592,6 +1694,7 @@ index ebb486a..d9360dc 100644
 +                #[strong]
 +                document,
 +                move |_, response| {
++                    obj.save_dialog_open.set(false);
 +                    if obj.save_job.borrow().is_some() || obj.document().as_ref() != Some(&document)
 +                    {
 +                        return;
@@ -1604,6 +1707,7 @@ index ebb486a..d9360dc 100644
 +                }
 +            ),
 +        );
++        self.save_dialog_open.set(true);
 +        dialog.present(Some(self.obj().as_ref()));
 +    }
  
@@ -1656,7 +1760,7 @@ index ebb486a..d9360dc 100644
                  }
              }
          ));
-@@ -913,3 +998,12 @@ impl imp::PpsDocumentView {
+@@ -913,3 +1000,12 @@ impl imp::PpsDocumentView {
          }
      }
  }
@@ -1999,7 +2103,7 @@ index db1bc7b..059d729 100644
  cargo_clippy = find_program('cargo-clippy', required: false)
  if cargo_clippy.found()
 diff --git a/shell/src/window.rs b/shell/src/window.rs
-index aec51d4..aa33530 100644
+index aec51d4..dfb0a10 100644
 --- a/shell/src/window.rs
 +++ b/shell/src/window.rs
 @@ -8,7 +8,7 @@ use glib::closure_local;
@@ -2011,7 +2115,24 @@ index aec51d4..aa33530 100644
  use papers_view::JobLoad;
  use papers_view::JobPriority;
  use papers_view::SizingMode;
-@@ -70,9 +70,6 @@ mod imp {
+@@ -31,6 +31,16 @@ pub enum WindowRunMode {
+ mod imp {
+     use super::*;
+ 
++    // Keep the revision the user was asked about across the dialog,
++    // any remote download and the asynchronous document load.
++    #[derive(Clone)]
++    struct ReloadRequest {
++        monitor: PpsFileMonitor,
++        generation: u64,
++        document: Document,
++        revision: u64,
++    }
++
+     #[derive(Default, Debug, CompositeTemplate)]
+     #[template(resource = "/org/gnome/papers/ui/window.ui")]
+     pub struct PpsWindow {
+@@ -70,12 +80,11 @@ mod imp {
          pub(super) local_path: RefCell<Option<PathBuf>>,
          pub(super) file: RefCell<Option<gio::File>>,
  
@@ -2021,7 +2142,12 @@ index aec51d4..aa33530 100644
          // Job
          pub(super) load_job: RefCell<Option<papers_view::JobLoad>>,
          pub(super) load_job_handler: RefCell<Option<glib::SignalHandlerId>>,
-@@ -132,10 +129,6 @@ mod imp {
++        reload_dialog_open: Cell<bool>,
++        reload_task: RefCell<Option<glib::JoinHandle<()>>>,
+         pub(super) reload_job: RefCell<Option<papers_view::JobLoad>>,
+         pub(super) reload_job_handler: RefCell<Option<glib::SignalHandlerId>>,
+     }
+@@ -132,10 +141,6 @@ mod imp {
                  return glib::Propagation::Stop;
              }
  
@@ -2032,7 +2158,18 @@ index aec51d4..aa33530 100644
              self.parent_close_request()
          }
      }
-@@ -180,6 +173,20 @@ mod imp {
+@@ -169,6 +174,10 @@ mod imp {
+         }
+ 
+         fn clear_reload_job(&self) {
++            // A previous notification may still be queued or downloading.
++            if let Some(task) = self.reload_task.take() {
++                task.abort();
++            }
+             if let Some(job) = self.reload_job.take() {
+                 if !job.is_finished() {
+                     job.cancel();
+@@ -180,6 +189,20 @@ mod imp {
              }
          }
  
@@ -2053,7 +2190,7 @@ index aec51d4..aa33530 100644
          fn set_mode(&self, mode: WindowRunMode) {
              if self.mode.get() == mode {
                  return;
-@@ -210,42 +217,28 @@ mod imp {
+@@ -210,44 +233,27 @@ mod imp {
              let win = super::PpsWindow::new();
              let imp = win.imp();
              let document = self.document_view.model().document().unwrap();
@@ -2103,13 +2240,37 @@ index aec51d4..aa33530 100644
 -            }
 -        }
 -
-         fn check_document_modified_reload(&self) -> bool {
+-        fn check_document_modified_reload(&self) -> bool {
 -            let Some(secondary_text) = self.check_document_modified() else {
-+            let Some(secondary_text) = self.document_view.modified_description() else {
-                 return false;
-             };
+-                return false;
+-            };
++        fn confirm_reload(&self, request: ReloadRequest, secondary_text: String) {
              let secondary_text_command =
-@@ -482,7 +475,6 @@ mod imp {
+                 gettext("If you reload the document, changes will be permanently lost.");
+             let text = gettext("File changed outside Document Viewer. Reload document?");
+@@ -268,18 +274,16 @@ mod imp {
+                     #[weak(rename_to = obj)]
+                     self,
+                     move |_, response| {
++                        obj.reload_dialog_open.set(false);
+                         if response == "yes" {
+-                            glib::spawn_future_local(async move {
+-                                obj.reload_document().await;
+-                            });
++                            obj.queue_reload(request.clone());
+                         }
+                     }
+                 ),
+             );
+ 
++            self.reload_dialog_open.set(true);
+             dialog.present(Some(self.obj().as_ref()));
+-
+-            true
+         }
+ 
+         fn run_presentation(&self) {
+@@ -482,7 +486,6 @@ mod imp {
              );
  
              self.clear_local_uri();
@@ -2117,7 +2278,7 @@ index aec51d4..aa33530 100644
          }
  
          async fn remote_file_copy_ready(
-@@ -497,22 +489,6 @@ mod imp {
+@@ -497,22 +500,6 @@ mod imp {
                      .unwrap()
                      .scheduler_push_job(JobPriority::PriorityNone);
  
@@ -2140,7 +2301,7 @@ index aec51d4..aa33530 100644
                  return;
              };
  
-@@ -543,17 +519,15 @@ mod imp {
+@@ -543,17 +530,15 @@ mod imp {
                      // it helps to resolve some mime types, say cbz.
                      let base_name = self.edit_name.borrow().clone();
                      let template = format!("document.XXXXXX-{base_name}");
@@ -2161,45 +2322,89 @@ index aec51d4..aa33530 100644
                          }
                          Err(e) => {
                              self.error_message(Some(&e), &gettext("Failed to Load Remote File."));
-@@ -687,6 +661,10 @@ mod imp {
-             };
+@@ -675,37 +660,34 @@ mod imp {
+             self.metadata.replace(Some(metadata));
+         }
  
-             let uri = file.uri();
-+            let Some(monitor) = self.monitor.borrow().clone() else {
-+                return;
-+            };
-+            let generation = monitor.generation();
- 
+-        fn reload_local(&self) {
+-            let Some(file) = self
+-                .local_path
+-                .borrow()
+-                .as_ref()
+-                .map(gio::File::for_path)
+-                .or(self.file.borrow().clone())
+-            else {
+-                return;
+-            };
+-
+-            let uri = file.uri();
+-
++        fn reload_local(&self, file: &gio::File, request: ReloadRequest) {
              let job = JobLoad::new();
-             job.set_uri(&uri);
-@@ -695,7 +673,8 @@ mod imp {
+-            job.set_uri(&uri);
++            job.set_uri(&file.uri());
+ 
+             let id = job.connect_finished(glib::clone!(
                  #[weak(rename_to = obj)]
                  self,
                  move |job| {
 -                    if job.is_succeeded().is_err() {
-+                    // A second view can start a save while this load is running.
-+                    if !obj.reload_is_current(&monitor, generation) || job.is_succeeded().is_err() {
-                         obj.clear_reload_job();
+-                        obj.clear_reload_job();
++                    obj.clear_reload_job();
++                    if !obj.reload_is_current(&request) || job.is_succeeded().is_err() {
                          obj.dest.take();
                          return;
-@@ -714,16 +693,29 @@ mod imp {
+                     }
+ 
+-                    let document = job.loaded_document();
+-
+-                    obj.document_view.reload_document(document.as_ref());
+-
+-                    obj.clear_reload_job();
++                    // A form can still have focus, and an already modified
++                    // document can have more edits than the user approved.
++                    let Some(document) = obj.document_view.prepare_reload() else {
++                        return;
++                    };
++                    let revision = document.edit_revision();
++                    if revision == request.revision {
++                        obj.document_view
++                            .reload_document(job.loaded_document().as_ref());
++                    } else if let Some(text) = obj.document_view.modified_description() {
++                        let mut updated = request.clone();
++                        updated.revision = revision;
++                        obj.confirm_reload(updated, text);
++                    }
+                 }
+             ));
+ 
+@@ -714,71 +696,83 @@ mod imp {
              self.reload_job_handler.replace(Some(id));
          }
  
 -        async fn copy_and_reload_local(&self, remote: &gio::File) {
-+        async fn reload_remote(&self) {
-+            let Some(remote) = self.file.borrow().clone() else {
+-            let target = gio::File::for_path(self.local_path.borrow().as_ref().unwrap());
++        async fn reload_document(&self, request: ReloadRequest) {
++            // A save or a new document may have superseded a queued reload
++            // or a confirmation dialog, including saves from another window.
++            if !self.reload_is_current(&request) {
++                return;
++            }
++            self.dest.take();
++
++            let Some(file) = self.file.borrow().clone() else {
 +                return;
 +            };
-+            let Some(monitor) = self.monitor.borrow().clone() else {
++            let target = self.local_path.borrow().as_ref().map(gio::File::for_path);
++            let Some(target) = target else {
++                self.reload_local(&file, request);
 +                return;
 +            };
-+            let generation = monitor.generation();
-             let target = gio::File::for_path(self.local_path.borrow().as_ref().unwrap());
  
+-            let (result, _) = remote.copy_future(
 +            // In-place saves update the original, not the download. A stale
 +            // cache is unsafe even if the server's mtime has not advanced.
-             let (result, _) = remote.copy_future(
++            let (result, _) = file.copy_future(
                  &target,
                  gio::FileCopyFlags::OVERWRITE,
                  glib::Priority::DEFAULT,
@@ -2207,14 +2412,16 @@ index aec51d4..aa33530 100644
  
 -            if let Err(e) = result.await {
 +            let result = result.await;
-+            if !self.reload_is_current(&monitor, generation) {
++            if !self.reload_is_current(&request) {
 +                return;
 +            }
 +            if let Err(e) = result {
                  if !e.matches(gio::IOErrorEnum::Cancelled) {
                      self.error_message(Some(&e), &gettext("Failed to Reload Document."));
                  }
-@@ -732,33 +724,6 @@ mod imp {
+             } else {
+-                self.reload_local();
++                self.reload_local(&target, request);
              }
          }
  
@@ -2239,45 +2446,69 @@ index aec51d4..aa33530 100644
 -                    // Remote file has changed
 -                    self.uri_mtime.set(mtime);
 -                    self.copy_and_reload_local(&remote).await;
--                }
++        fn queue_reload(&self, request: ReloadRequest) {
++            let task = glib::spawn_future_local(glib::clone!(
++                #[weak(rename_to = obj)]
++                self,
++                async move {
++                    obj.reload_document(request).await;
+                 }
 -            }
--
++            ));
++            self.reload_task.replace(Some(task));
++        }
+ 
 -            self.reload_local();
++        fn reload_is_current(&self, request: &ReloadRequest) -> bool {
++            self.monitor.borrow().as_ref() == Some(&request.monitor)
++                && !request.monitor.is_suspended()
++                && request.monitor.generation() == request.generation
++                && self.obj().document().as_ref() == Some(&request.document)
+         }
+ 
+-        async fn reload_document(&self) {
++        fn file_changed(&self, monitor: PpsFileMonitor) {
++            if self.monitor.borrow().as_ref() != Some(&monitor)
++                || monitor.is_suspended()
++                || self.reload_dialog_open.get()
++            {
++                return;
++            }
+             self.clear_reload_job();
+-            self.dest.take();
+-
+-            if self.local_path.borrow().is_some() {
+-                self.reload_remote().await;
++            let Some(document) = self.document_view.prepare_reload() else {
++                return;
++            };
++            let request = ReloadRequest {
++                generation: monitor.generation(),
++                monitor,
++                revision: document.edit_revision(),
++                document,
++            };
++            if let Some(text) = self.document_view.modified_description() {
++                self.confirm_reload(request, text);
+             } else {
+-                self.reload_local();
+-            }
 -        }
 -
-         async fn reload_document(&self) {
-             self.clear_reload_job();
-             self.dest.take();
-@@ -770,12 +735,27 @@ mod imp {
+-        fn file_changed(&self) {
+-            if !self.check_document_modified_reload() {
+-                glib::spawn_future_local(glib::clone!(
+-                    #[weak(rename_to = obj)]
+-                    self,
+-                    async move {
+-                        obj.reload_document().await;
+-                    }
+-                ));
++                self.queue_reload(request);
              }
          }
  
--        fn file_changed(&self) {
-+        fn reload_is_current(&self, monitor: &PpsFileMonitor, generation: u64) -> bool {
-+            self.monitor.borrow().as_ref() == Some(monitor)
-+                && !monitor.is_suspended()
-+                && monitor.generation() == generation
-+        }
-+
-+        fn file_changed(&self, monitor: PpsFileMonitor) {
-+            let generation = monitor.generation();
-+            if !self.reload_is_current(&monitor, generation) {
-+                return;
-+            }
-             if !self.check_document_modified_reload() {
-                 glib::spawn_future_local(glib::clone!(
-                     #[weak(rename_to = obj)]
-                     self,
-                     async move {
-+                        // A save or a new document may have superseded this
-+                        // notification before the queued future starts.
-+                        if !obj.reload_is_current(&monitor, generation) {
-+                            return;
-+                        }
-                         obj.reload_document().await;
-                     }
-                 ));
-@@ -826,8 +806,23 @@ mod imp {
+@@ -826,8 +820,23 @@ mod imp {
              file: &impl IsA<gio::File>,
              dest: Option<&papers_document::LinkDest>,
              mode: Option<WindowRunMode>,
@@ -2301,7 +2532,7 @@ index aec51d4..aa33530 100644
              self.clear_local_uri();
  
              self.dest.replace(dest.cloned());
-@@ -840,27 +835,20 @@ mod imp {
+@@ -840,27 +849,20 @@ mod imp {
                  closure_local!(
                      #[weak_allow_none(rename_to = obj)]
                      self,
@@ -2334,7 +2565,7 @@ index aec51d4..aa33530 100644
  
              self.setup_window_size();
  
-@@ -896,6 +884,7 @@ mod imp {
+@@ -896,6 +898,7 @@ mod imp {
  
                              obj.document_view.open_document(
                                  &document,
@@ -2342,7 +2573,7 @@ index aec51d4..aa33530 100644
                                  obj.metadata.borrow().clone().as_ref(),
                                  dest.as_ref(),
                                  pending_mode,
-@@ -990,7 +979,7 @@ mod imp {
+@@ -990,7 +993,7 @@ mod imp {
              self.load_job.replace(Some(load_job.clone()));
              self.load_job_handler.replace(Some(id));
  
@@ -2351,7 +2582,7 @@ index aec51d4..aa33530 100644
  
              let file = file.clone();
  
-@@ -1027,8 +1016,8 @@ mod imp {
+@@ -1027,8 +1030,8 @@ mod imp {
  
                      // If the file doesn't have a normal local path or if it's remote file,
                      // then copy it locally before opening to avoid permission or access problems.
@@ -2362,7 +2593,7 @@ index aec51d4..aa33530 100644
                      } else {
                          // File appears to be local, but verify it's actually seekable.
                          // Some FUSE-backed GVFS filesystems may provide paths but still have seekability issues
-@@ -1038,7 +1027,7 @@ mod imp {
+@@ -1038,7 +1041,7 @@ mod imp {
                              Ok(stream) => {
                                  // Check If the stream doesn’t support seeking at all, then treat it as remote.
                                  if !stream.can_seek() {
@@ -2371,7 +2602,7 @@ index aec51d4..aa33530 100644
                                  }
  
                                  // Verify that G_SEEK_END works because
-@@ -1048,7 +1037,7 @@ mod imp {
+@@ -1048,7 +1051,7 @@ mod imp {
                                      .seek(0, glib::SeekType::End, gio::Cancellable::NONE)
                                      .is_err()
                                  {
@@ -2380,7 +2611,7 @@ index aec51d4..aa33530 100644
                                  }
  
                                  // If stream is properly seekable, load directly
-@@ -1058,7 +1047,7 @@ mod imp {
+@@ -1058,7 +1061,7 @@ mod imp {
                              }
                              Err(_) => {
                                  // If it failed to open stream, try copying to local
@@ -2389,7 +2620,7 @@ index aec51d4..aa33530 100644
                              }
                          }
                      }
-@@ -1297,6 +1286,13 @@ impl PpsWindow {
+@@ -1297,6 +1300,13 @@ impl PpsWindow {
          self.imp().file.borrow().as_ref().map(|f| f.uri().into())
      }
  
@@ -2403,7 +2634,7 @@ index aec51d4..aa33530 100644
      pub fn open(
          &self,
          file: &gio::File,
-@@ -1339,3 +1335,539 @@ impl Default for PpsWindow {
+@@ -1339,3 +1349,672 @@ impl Default for PpsWindow {
          Self::new()
      }
  }
@@ -2446,7 +2677,7 @@ index aec51d4..aa33530 100644
 +            ));
 +        }
 +        objects.push(
-+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /Rect [10 10 90 30] /P 3 0 R >>"
++            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (old) /Rect [10 10 90 30] /P 3 0 R >>"
 +                .to_string(),
 +        );
 +        let mut pdf = "%PDF-1.4\n".to_string();
@@ -2516,18 +2747,133 @@ index aec51d4..aa33530 100644
 +        document.disconnect(handler);
 +    }
 +
-+    fn find_view(widget: &gtk::Widget) -> Option<papers_view::View> {
-+        if let Ok(view) = widget.clone().downcast::<papers_view::View>() {
++    fn find_widget<T: IsA<gtk::Widget>>(widget: &gtk::Widget) -> Option<T> {
++        if let Ok(view) = widget.clone().downcast::<T>() {
 +            return Some(view);
 +        }
 +        let mut child = widget.first_child();
 +        while let Some(widget) = child {
-+            if let Some(view) = find_view(&widget) {
++            if let Some(view) = find_widget(&widget) {
 +                return Some(view);
 +            }
 +            child = widget.next_sibling();
 +        }
 +        None
++    }
++
++    fn approve_reload(window: &PpsWindow) {
++        let dialog = window
++            .visible_dialog()
++            .and_downcast::<adw::AlertDialog>()
++            .unwrap();
++        assert_eq!(dialog.default_response().as_deref(), Some("yes"));
++        dialog
++            .default_widget()
++            .and_downcast::<gtk::Button>()
++            .unwrap()
++            .emit_clicked();
++    }
++
++    fn wait_for_reload_start(window: &PpsWindow) {
++        // Dispatch one main-context iteration at a time. The worker can finish
++        // immediately, but the replacement must wait for its main-thread callback.
++        let context = glib::MainContext::default();
++        let deadline = Instant::now() + Duration::from_secs(10);
++        while window.imp().reload_job.borrow().is_none() {
++            assert!(Instant::now() < deadline, "reload did not start");
++            context.iteration(false);
++        }
++    }
++
++    fn annotations_during_reload_require_confirmation(window: &PpsWindow) {
++        let document = window.document().unwrap();
++        let annotations = document.dynamic_cast_ref::<DocumentAnnotations>().unwrap();
++        let page = document.page(4).unwrap();
++        let monitor = window.imp().monitor.borrow().clone().unwrap();
++        monitor.emit_by_name::<()>("changed", &[]);
++
++        // First interrupt a clean reload, then one that the user approved
++        // while the document was already marked modified.
++        for count in 1..=2 {
++            wait_for_reload_start(window);
++            let annotation = papers_document::AnnotationText::new(&page);
++            annotation.set_label("Test author");
++            annotation.set_contents(&format!("during reload {count}"));
++            annotations.add_annotation(&annotation);
++            pump_until(|| window.imp().reload_job.borrow().is_none());
++            assert_eq!(
++                window.document().as_ref(),
++                Some(&document),
++                "reload lost edit {count}"
++            );
++            assert_eq!(annotations.annotations(&page).len(), count);
++            approve_reload(window);
++        }
++        // This time there are no more edits. Do not ask again.
++        pump_until(|| {
++            window.document().as_ref() != Some(&document) && window.visible_dialog().is_none()
++        });
++        assert!(!window.document().unwrap().is_modified());
++    }
++
++    fn focused_form_requires_reload_confirmation(window: &PpsWindow) {
++        let document = window.document().unwrap();
++        let document_view = window.imp().document_view.clone();
++        let view = find_widget::<papers_view::View>(document_view.upcast_ref()).unwrap();
++        // Only search the PDF view. The page selector also contains an entry.
++        let editor = || find_widget::<gtk::Entry>(view.upcast_ref());
++        pump_until(|| editor().is_some_and(|entry| entry.is_mapped()));
++        let entry = editor().unwrap();
++        assert!(entry.grab_focus());
++        assert_eq!(entry.text(), "old");
++        entry.set_text("Typing");
++        assert!(RootExt::focus(window).unwrap().is_ancestor(&entry));
++        let (forms, field) = text_field(&document);
++        assert_eq!(
++            forms.form_field_text_get_text(&field).as_deref(),
++            Some("old")
++        );
++        assert!(!document.is_modified());
++
++        let monitor = window.imp().monitor.borrow().clone().unwrap();
++        monitor.emit_by_name::<()>("changed", &[]);
++        let replaced = || window.document().as_ref() != Some(&document);
++        pump_until(|| window.visible_dialog().is_some() || replaced());
++        assert!(
++            !replaced(),
++            "reload discarded a focused form without asking"
++        );
++        assert_eq!(
++            forms.form_field_text_get_text(&field).as_deref(),
++            Some("Typing")
++        );
++
++        // Dismissing the warning must leave the live document intact.
++        // Repeated notifications must not stack more confirmation dialogs.
++        monitor.emit_by_name::<()>("changed", &[]);
++        window.visible_dialog().unwrap().close();
++        pump_until(|| window.visible_dialog().is_none());
++        assert!(!replaced());
++        monitor.emit_by_name::<()>("changed", &[]);
++        approve_reload(window);
++        wait_for_reload_start(window);
++        assert!(entry.grab_focus());
++        entry.set_text("Still typing");
++        pump_until(|| window.imp().reload_job.borrow().is_none());
++        assert!(!replaced(), "reload discarded input typed during loading");
++        assert_eq!(
++            forms.form_field_text_get_text(&field).as_deref(),
++            Some("Still typing")
++        );
++        approve_reload(window);
++        pump_until(|| replaced() && window.visible_dialog().is_none());
++        let reloaded = window.document().unwrap();
++        assert!(!reloaded.is_modified());
++        let (forms, field) = text_field(&reloaded);
++        assert_eq!(
++            forms.form_field_text_get_text(&field).as_deref(),
++            Some("old")
++        );
 +    }
 +
 +    fn trigger_contains(trigger: &gtk::ShortcutTrigger, expected: &gtk::ShortcutTrigger) -> bool {
@@ -2672,11 +3018,22 @@ index aec51d4..aa33530 100644
 +            .unwrap();
 +        assert_eq!(window.uri(), other.uri());
 +        let (forms, field) = text_field(&document);
++        // Edit after the monitor check, before the download can finish.
++        // Taking the revision only when JobLoad starts would lose this edit.
++        monitor.emit_by_name::<()>("changed", &[]);
 +        forms.form_field_text_set_text(&field, "OtherWindow");
++        pump_until(|| {
++            window.visible_dialog().is_some() || window.document().as_ref() != Some(&document)
++        });
++        assert_eq!(window.document().as_ref(), Some(&document));
 +        activate_shortcut(&save, &other.imp().document_view.get());
 +        assert!(monitor.is_suspended());
 +        pump_until(|| !monitor.is_suspended());
 +        assert_saved_text(&original, "OtherWindow");
++        // The other window's completed save invalidates the old prompt.
++        approve_reload(&window);
++        pump_until(|| window.visible_dialog().is_none());
++        assert_eq!(window.document().as_ref(), Some(&document));
 +        other.close();
 +        assert!(cache.is_file());
 +
@@ -2693,10 +3050,15 @@ index aec51d4..aa33530 100644
 +        assert!(view.modified_description().is_some());
 +        std::fs::remove_dir(&path).unwrap();
 +        std::fs::rename(&backup, &path).unwrap();
-+        window
++        // Restoring the original can notify the monitor while Retry is open.
++        // A destructive reload must not become the default action here.
++        monitor.emit_by_name::<()>("changed", &[]);
++        let dialog = window
 +            .visible_dialog()
 +            .and_downcast::<adw::AlertDialog>()
-+            .unwrap()
++            .unwrap();
++        assert_eq!(dialog.default_response().as_deref(), Some("retry"));
++        dialog
 +            .default_widget()
 +            .and_downcast::<gtk::Button>()
 +            .unwrap()
@@ -2772,9 +3134,11 @@ index aec51d4..aa33530 100644
 +        let save = document_shortcut(document_view.upcast_ref(), "<Ctrl>S", "doc.save");
 +        document_shortcut(document_view.upcast_ref(), "<Ctrl><Shift>S", "doc.save-as");
 +        let model = document_view.model();
++        focused_form_requires_reload_confirmation(&window);
++        annotations_during_reload_require_confirmation(&window);
 +        model.set_page(4);
 +        pump_for(Duration::from_millis(500));
-+        let view = find_view(document_view.upcast_ref::<gtk::Widget>()).unwrap();
++        let view = find_widget::<papers_view::View>(document_view.upcast_ref()).unwrap();
 +        let scroll = view.dynamic_cast::<gtk::Scrollable>().unwrap();
 +        let vertical = scroll.vadjustment().unwrap();
 +        vertical.set_value(vertical.value() + 120.0);

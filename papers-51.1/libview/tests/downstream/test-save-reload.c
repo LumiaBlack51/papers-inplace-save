@@ -91,8 +91,11 @@ int main (int argc, char **argv) {
         PpsPoint p = { 40, 40 + cycle * 25 };
         GdkRGBA color = { 0, 0, 0, 1 };
         PpsAnnotation *a = g_object_ref (pps_annotations_context_add_annotation_sync (ctx, 0, PPS_ANNOTATION_TYPE_FREE_TEXT, &p, &p, &color, NULL));
+        guint64 added = pps_document_get_edit_revision (doc);
         g_autofree char *contents = g_strdup_printf ("save regression %d", cycle);
         pps_annotation_set_contents (a, contents);
+        guint64 edited = pps_document_get_edit_revision (doc);
+        g_assert_cmpuint (edited, >, added);
         if (type == PPS_COMPRESSION_LZMA && cycle == 2) {
             g_autoptr (GBytes) before = g_file_load_bytes (copy, NULL, NULL, &error);
             g_assert_no_error (error);
@@ -116,6 +119,7 @@ int main (int argc, char **argv) {
             g_assert_true (g_bytes_equal (before, after));
         }
         save (doc, uri, TRUE);
+        g_assert_cmpuint (pps_document_get_edit_revision (doc), ==, edited);
         PpsDocument *next = open_doc (uri);
         loaded = FALSE;
         pps_document_model_set_document (model, next);

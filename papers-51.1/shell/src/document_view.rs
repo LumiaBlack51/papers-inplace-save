@@ -963,6 +963,17 @@ impl PpsDocumentView {
         self.imp().modified_description()
     }
 
+    pub(crate) fn prepare_reload(&self) -> Option<Document> {
+        let imp = self.imp();
+        // Save As can clear the modified flag before the transfer succeeds.
+        // Keep reload prompts out of the way of Retry and Save As too.
+        if imp.save_job.borrow().is_some() || imp.save_dialog_open.get() {
+            return None;
+        }
+        imp.view.commit_form_edits();
+        imp.document()
+    }
+
     pub fn set_filenames(&self, display_name: &str, edit_name: &str) {
         self.imp().set_filenames(display_name, edit_name);
     }

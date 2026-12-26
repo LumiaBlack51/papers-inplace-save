@@ -475,6 +475,7 @@ impl imp::PpsDocumentView {
                 #[strong]
                 document,
                 move |_, response| {
+                    obj.save_dialog_open.set(false);
                     if obj.save_job.borrow().is_some() || obj.document().as_ref() != Some(&document)
                     {
                         return;
@@ -487,6 +488,7 @@ impl imp::PpsDocumentView {
                 }
             ),
         );
+        self.save_dialog_open.set(true);
         dialog.present(Some(self.obj().as_ref()));
     }
 

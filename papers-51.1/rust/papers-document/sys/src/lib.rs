@@ -2788,6 +2788,7 @@ unsafe extern "C" {
         document: *mut PpsDocument,
         info: *mut PpsDocumentBackendInfo,
     ) -> gboolean;
+    pub fn pps_document_get_edit_revision(document: *mut PpsDocument) -> u64;
     pub fn pps_document_get_info(document: *mut PpsDocument) -> *mut PpsDocumentInfo;
     pub fn pps_document_get_max_label_len(document: *mut PpsDocument) -> c_int;
     pub fn pps_document_get_max_page_size(
